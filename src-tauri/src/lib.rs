@@ -373,12 +373,9 @@ async fn fetch_models(state: State<'_, AppState>, backend: String) -> Result<Vec
 }
 
 #[tauri::command]
-async fn get_hardware_stats() -> Result<HardwareStats, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        tauri::async_runtime::block_on(runners::read_hardware_stats())
-    })
-    .await
-    .map_err(|e| format!("Hardware stats task failed: {e}"))
+fn get_hardware_stats() -> Result<HardwareStats, String> {
+    let stats = tauri::async_runtime::block_on(runners::read_hardware_stats());
+    Ok(stats)
 }
 
 #[tauri::command]
