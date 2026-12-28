@@ -8,22 +8,29 @@ import {
   Cpu,
   ExternalLink,
   FolderOpen,
+  Gauge,
   Network,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Settings,
+  Shield,
   Sparkles,
   Square,
   Trash2,
   Zap,
 } from "lucide-react";
 import type {
+  AgyQuotaGroup,
   AppSettings,
   Backend,
+  GeminiModelInfo,
   GeneratedBridgeInfo,
   HardwareStats,
   McpBridgeConfig,
+  McpServerConfig,
+  McpTestResult,
   McpStatus,
   PoolSummary,
   RunEvent,
@@ -31,9 +38,10 @@ import type {
   Skill,
   StepItem,
   Tab,
+  VaultEntry,
 } from "./types";
 
-const APP_VERSION = "0.2.1";
+const APP_VERSION = "0.5.0";
 
 const DEFAULT_MODELS: Record<Backend, string[]> = {
   agy: [
@@ -48,9 +56,79 @@ const DEFAULT_MODELS: Record<Backend, string[]> = {
     "claude-opus-5-5-high",
   ],
   claude: ["default", "sonnet", "opus", "haiku"],
-  "gemini-api": ["gemini-2.5-flash", "gemini-2.5-pro"],
+  "gemini-api": [
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemma-4",
+  ],
   local: ["local-model"],
 };
+
+const DEFAULT_GEMINI_MODELS: GeminiModelInfo[] = [
+  { id: "gemini-helium", display_name: "Gemini Helium", tier: "free", input_token_limit: 1048576 },
+  { id: "gemini-4-hydrogen", display_name: "Gemini 4 Hydrogen", tier: "free", input_token_limit: 1048576 },
+  { id: "gemini-3.8-flash", display_name: "Gemini 3.8 Flash", tier: "free", input_token_limit: 1048576 },
+  { id: "gemini-3.6-flash", display_name: "Gemini 3.6 Flash", tier: "free", input_token_limit: 1048576 },
+  { id: "gemini-3.5-flash-lite", display_name: "Gemini 3.5 Flash-Lite", tier: "free", input_token_limit: 1048576 },
+  { id: "gemma-4", display_name: "Gemma 4", tier: "free", input_token_limit: 131072 },
+];
+
+const MCP_PRESETS: Array<McpServerConfig & { install_hint: string }> = [
+  {
+    id: "agent-browser",
+    name: "Vercel Agent Browser",
+    description: "Native Rust browser automation with compact @eN snapshots (vercel-labs/agent-browser).",
+    command: "agent-browser",
+    args: ["mcp"],
+    env: {},
+    enabled_by_default: false,
+    install_hint: "npm install -g agent-browser && agent-browser install",
+  },
+  {
+    id: "blender",
+    name: "Blender MCP",
+    description: "Control Blender scenes, meshes, materials & scripts (ahujasid/mcp-for-blender).",
+    command: "uvx",
+    args: ["mcp-for-blender"],
+    env: {},
+    enabled_by_default: false,
+    install_hint: "uvx mcp-for-blender install-addon (then enable add-on in Blender)",
+  },
+  {
+    id: "chrome-devtools",
+    name: "Chrome DevTools MCP",
+    description: "Inspect live Chrome console, network, DOM & perf traces (ChromeDevTools/chrome-devtools-mcp).",
+    command: "npx",
+    args: ["-y", "chrome-devtools-mcp@latest"],
+    env: { CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: "1" },
+    enabled_by_default: false,
+    install_hint: "Requires Node.js + Chrome (auto-downloads via npx)",
+  },
+];
+
+const VAULT_OAUTH_PRESETS = [
+  {
+    id: "google-elevenlabs",
+    label: "Google + ElevenLabs",
+    url: "https://elevenlabs.io/app/sign-in",
+    notes: "Sign in with Google once — keeps Google SSO + ElevenLabs authenticated.",
+  },
+  {
+    id: "google-main",
+    label: "Google Account",
+    url: "https://accounts.google.com",
+    notes: "Shared Google login session for Google-connected web apps.",
+  },
+  {
+    id: "github-web",
+    label: "GitHub Web",
+    url: "https://github.com/login",
+    notes: "Persistent GitHub web session (works with 2FA / passkeys).",
+  },
+];
 
 function poolClass(pool: string): string {
   return `pool-tag pool-${pool.replace(/[^a-z0-9-]/gi, "-")}`;
@@ -73,13 +151,74 @@ function poolLabel(pool: string): string {
   }
 }
 
+function formatResetCountdown(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso) - Date.now();
+  if (Number.isNaN(ms) || ms <= 0) return "resetting soon";
+  const mins = Math.floor(ms / 60000);
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const remMins = mins % 60;
+  if (days > 0) return `resets in ${days}d ${hours}h`;
+  if (hours > 0) return `resets in ${hours}h ${remMins}m`;
+  return `resets in ${remMins}m`;
+}
+
+function fillClass(pct: number): string {
+  if (pct >= 50) return "progress-fill fill-high";
+  if (pct >= 20) return "progress-fill fill-mid";
+  return "progress-fill fill-low";
+}
+
+function parseAgyQuotaGroups(raw: Record<string, unknown>): AgyQuotaGroup[] {
+  try {
+    const cmd = raw.command as Record<string, unknown> | undefined;
+    const data = cmd?.data as Record<string, unknown> | undefined;
+    const groups = data?.groups as AgyQuotaGroup[] | undefined;
+    if (Array.isArray(groups)) {
+      return groups;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
 export default function App() {
   const [tab, setTab] = useState<Tab>("run");
   const [projectDir, setProjectDir] = useState("");
   const [backend, setBackend] = useState<Backend>("agy");
   const [model, setModel] = useState("default");
   const [effort, setEffort] = useState("auto");
+  const [agyMode, setAgyMode] = useState("default");
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [activeMcps, setActiveMcps] = useState<string[]>([]);
+  const [mcpTestResults, setMcpTestResults] = useState<Record<string, McpTestResult>>({});
+  const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
+  const [newMcpId, setNewMcpId] = useState("");
+  const [newMcpName, setNewMcpName] = useState("");
+  const [newMcpCmd, setNewMcpCmd] = useState("");
+  const [newMcpArgs, setNewMcpArgs] = useState("");
+  const [newMcpDesc, setNewMcpDesc] = useState("");
+  const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([]);
+  const [activeVaultProfile, setActiveVaultProfile] = useState("");
+  const [openingVaultId, setOpeningVaultId] = useState<string | null>(null);
+  const [oauthId, setOauthId] = useState("");
+  const [oauthLabel, setOauthLabel] = useState("");
+  const [oauthUrl, setOauthUrl] = useState("https://");
+  const [oauthNotes, setOauthNotes] = useState("");
+  const [pwId, setPwId] = useState("");
+  const [pwLabel, setPwLabel] = useState("");
+  const [pwUrl, setPwUrl] = useState("https://");
+  const [pwUser, setPwUser] = useState("");
+  const [pwSecret, setPwSecret] = useState("");
+  const [savingPw, setSavingPw] = useState(false);
   const [modelChoices, setModelChoices] = useState<string[]>(DEFAULT_MODELS.agy);
+  const [geminiModels, setGeminiModels] = useState<GeminiModelInfo[]>(DEFAULT_GEMINI_MODELS);
+  const [geminiFreeOnly, setGeminiFreeOnly] = useState(true);
+  const [customModelMode, setCustomModelMode] = useState(false);
+  const [loadingModels, setLoadingModels] = useState(false);
+
   const [prompt, setPrompt] = useState("");
   const [skills, setSkills] = useState<Skill[]>([]);
   const [activeSkills, setActiveSkills] = useState<string[]>([]);
@@ -94,13 +233,20 @@ export default function App() {
   const [history, setHistory] = useState<RunRecord[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [output, setOutput] = useState(
-    "Ready. Pick a project folder, shift gears, and run a prompt."
+    "Welcome to CClutch Break v0.3.0.\n\n1. Pick a project folder above.\n2. Choose an engine on the left (Antigravity, Claude CLI, Gemini API, or Local LLM).\n3. Click 'Check Quota' anytime for a 0-token manual quota refresh.\n4. Write a prompt below and press Ctrl+Enter."
   );
   const [steps, setSteps] = useState<StepItem[]>([]);
   const [showSteps, setShowSteps] = useState(true);
   const [lastStats, setLastStats] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [agyQuota, setAgyQuota] = useState<string | null>(null);
+
+  const [agyQuotaGroups, setAgyQuotaGroups] = useState<AgyQuotaGroup[]>([]);
+  const [agyQuotaRaw, setAgyQuotaRaw] = useState<string | null>(null);
+  const [agyQuotaError, setAgyQuotaError] = useState<string | null>(null);
+  const [agyQuotaCheckedAt, setAgyQuotaCheckedAt] = useState<string | null>(null);
+  const [checkingQuota, setCheckingQuota] = useState(false);
+  const [showRawQuota, setShowRawQuota] = useState(false);
+
   const [hw, setHw] = useState<HardwareStats | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -112,7 +258,7 @@ export default function App() {
     agy_binary: "agy",
     claude_binary: "claude",
     gemini_api_key: "",
-    gemini_default_model: "gemini-2.5-flash",
+    gemini_default_model: "gemini-helium",
     last_project_dir: "",
   });
 
@@ -191,15 +337,53 @@ export default function App() {
     }
   };
 
+  const loadGeminiModels = async (silent = false) => {
+    setLoadingModels(true);
+    try {
+      const found = await invoke<GeminiModelInfo[]>("fetch_gemini_models");
+      if (found.length > 0) {
+        setGeminiModels(found);
+        const freeList = found.filter((m) => m.tier === "free");
+        if (!silent) {
+          notify(`Loaded ${found.length} Gemini models (${freeList.length} Free Tier, 0 tokens used).`);
+        }
+      } else if (!silent) {
+        notify("No Gemini models returned.");
+      }
+    } catch (e) {
+      if (!silent) {
+        notify(`Gemini model fetch failed: ${String(e)}`);
+      }
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
   useEffect(() => {
     invoke<AppSettings>("get_settings").then((cfg) => {
-      setSettings(cfg);
-      if (cfg.last_project_dir) {
-        setProjectDir(cfg.last_project_dir);
-        refreshSkills(cfg.last_project_dir);
+      // Auto-migrate dead gemini-2.5-flash saved in v0.2.x settings
+      const safeCfg =
+        cfg.gemini_default_model === "gemini-2.5-flash"
+          ? { ...cfg, gemini_default_model: "gemini-helium" }
+          : cfg;
+      setSettings(safeCfg);
+      if (safeCfg.last_project_dir) {
+        setProjectDir(safeCfg.last_project_dir);
+        refreshSkills(safeCfg.last_project_dir);
+      }
+      // If user already has a Gemini API key saved, fetch available models once (0 tokens)
+      if (safeCfg.gemini_api_key.trim().length > 0) {
+        loadGeminiModels(true);
       }
     });
     invoke<McpBridgeConfig>("get_mcp_config").then((m) => setMcpCfg(m));
+    invoke<VaultEntry[]>("list_vault_entries").then((entries) => {
+      setVaultEntries(entries);
+    });
+    invoke<McpServerConfig[]>("list_mcp_servers").then((list) => {
+      setMcpServers(list);
+      setActiveMcps(list.filter((s) => s.enabled_by_default).map((s) => s.id));
+    });
     refreshTelemetry();
     refreshMcpStatus();
 
@@ -273,28 +457,44 @@ export default function App() {
 
   const switchBackend = (next: Backend) => {
     setBackend(next);
+    setCustomModelMode(false);
     const list = DEFAULT_MODELS[next];
     setModelChoices(list);
     if (next === "local") {
       setModel(settings.local_default_model || "local-model");
     } else if (next === "gemini-api") {
-      setModel(settings.gemini_default_model || "gemini-2.5-flash");
+      const def =
+        settings.gemini_default_model && settings.gemini_default_model !== "gemini-2.5-flash"
+          ? settings.gemini_default_model
+          : "gemini-helium";
+      setModel(def);
     } else {
       setModel("default");
     }
   };
 
   const handleFetchModels = async () => {
+    if (backend === "gemini-api") {
+      await loadGeminiModels(false);
+      return;
+    }
+    setLoadingModels(true);
     try {
       const found = await invoke<string[]>("fetch_models", { backend });
       if (found.length === 0) {
         notify("No dynamic models returned.");
         return;
       }
-      setModelChoices(backend === "agy" ? ["default", ...found] : found);
+      const nextList = backend === "agy" ? ["default", ...found] : found;
+      setModelChoices(nextList);
+      if (backend === "local" && found.length > 0) {
+        setModel(found[0]);
+      }
       notify(`Loaded ${found.length} models for ${backend}.`);
     } catch (e) {
       notify(`Model fetch failed: ${String(e)}`);
+    } finally {
+      setLoadingModels(false);
     }
   };
 
@@ -325,6 +525,201 @@ export default function App() {
     );
   };
 
+  const toggleMcp = (id: string) => {
+    setActiveMcps((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const persistMcpServers = async (next: McpServerConfig[], toastMsg?: string) => {
+    try {
+      await invoke("save_mcp_servers", { servers: next });
+      setMcpServers(next);
+      if (toastMsg) notify(toastMsg);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
+  const handleAddPresetMcp = async (preset: McpServerConfig) => {
+    if (mcpServers.some((s) => s.id === preset.id)) {
+      notify(`@${preset.id} is already attached.`);
+      return;
+    }
+    const next = [
+      ...mcpServers,
+      {
+        id: preset.id,
+        name: preset.name,
+        description: preset.description,
+        command: preset.command,
+        args: preset.args,
+        env: preset.env,
+        enabled_by_default: true,
+      },
+    ];
+    await persistMcpServers(next, `Attached @${preset.id}.`);
+    setActiveMcps((prev) => (prev.includes(preset.id) ? prev : [...prev, preset.id]));
+  };
+
+  const handleAddCustomMcp = async () => {
+    const id = newMcpId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    if (!id || !newMcpCmd.trim()) {
+      notify("Server ID and Command are required.");
+      return;
+    }
+    if (mcpServers.some((s) => s.id === id)) {
+      notify(`Server '@${id}' already exists.`);
+      return;
+    }
+    const args = newMcpArgs
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const next: McpServerConfig[] = [
+      ...mcpServers,
+      {
+        id,
+        name: newMcpName.trim() || id,
+        description: newMcpDesc.trim() || "Custom stdio MCP server",
+        command: newMcpCmd.trim(),
+        args,
+        env: {},
+        enabled_by_default: true,
+      },
+    ];
+    await persistMcpServers(next, `Attached @${id}.`);
+    setActiveMcps((prev) => [...prev, id]);
+    setNewMcpId("");
+    setNewMcpName("");
+    setNewMcpCmd("");
+    setNewMcpArgs("");
+    setNewMcpDesc("");
+  };
+
+  const handleRemoveMcp = async (id: string) => {
+    const next = mcpServers.filter((s) => s.id !== id);
+    await persistMcpServers(next, `Removed @${id}.`);
+    setActiveMcps((prev) => prev.filter((x) => x !== id));
+  };
+
+  const handleTestMcp = async (server: McpServerConfig) => {
+    setTestingMcpId(server.id);
+    try {
+      const res = await invoke<McpTestResult>("test_mcp_server_cmd", {
+        projectDir,
+        server,
+      });
+      setMcpTestResults((prev) => ({ ...prev, [server.id]: res }));
+      if (res.ok) {
+        notify(`@${server.id} connected (${res.tool_count} tools).`);
+      } else {
+        notify(`@${server.id} failed: ${res.error || "Unknown error"}`);
+      }
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setTestingMcpId(null);
+    }
+  };
+
+  const refreshVault = async () => {
+    try {
+      const entries = await invoke<VaultEntry[]>("list_vault_entries");
+      setVaultEntries(entries);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleCreateOauthPreset = async (p: {
+    id: string;
+    label: string;
+    url: string;
+    notes: string;
+  }) => {
+    try {
+      await invoke<VaultEntry>("create_vault_oauth_profile", {
+        id: p.id,
+        label: p.label,
+        url: p.url,
+        notes: p.notes,
+      });
+      await refreshVault();
+      setActiveVaultProfile(p.id);
+      notify(`Created profile '${p.label}'. Click 'Open Browser to Sign In' to log in once.`);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
+  const handleCreateCustomOauth = async () => {
+    try {
+      const created = await invoke<VaultEntry>("create_vault_oauth_profile", {
+        id: oauthId,
+        label: oauthLabel,
+        url: oauthUrl,
+        notes: oauthNotes,
+      });
+      setOauthId("");
+      setOauthLabel("");
+      setOauthUrl("https://");
+      setOauthNotes("");
+      await refreshVault();
+      setActiveVaultProfile(created.id);
+      notify(`Created profile '${created.label}'.`);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
+  const handleOpenVaultLogin = async (id: string) => {
+    setOpeningVaultId(id);
+    try {
+      const msg = await invoke<string>("open_vault_login_window", { id });
+      notify(msg);
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setOpeningVaultId(null);
+    }
+  };
+
+  const handleSaveVaultPassword = async () => {
+    setSavingPw(true);
+    try {
+      const created = await invoke<VaultEntry>("save_vault_password_login", {
+        id: pwId,
+        label: pwLabel,
+        url: pwUrl,
+        username: pwUser,
+        password: pwSecret,
+      });
+      setPwId("");
+      setPwLabel("");
+      setPwUrl("https://");
+      setPwUser("");
+      setPwSecret("");
+      await refreshVault();
+      notify(`Encrypted '${created.id}' in agent-browser auth vault.`);
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setSavingPw(false);
+    }
+  };
+
+  const handleDeleteVaultEntry = async (id: string) => {
+    try {
+      await invoke("delete_vault_entry_cmd", { id });
+      if (activeVaultProfile === id) setActiveVaultProfile("");
+      await refreshVault();
+      notify(`Deleted vault entry '${id}'.`);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
   const handleRun = async () => {
     if (!prompt.trim() || activeRunId) return;
     setTab("run");
@@ -337,8 +732,11 @@ export default function App() {
         backend,
         model,
         effort,
+        agyMode,
         prompt,
         activeSkills,
+        activeMcps,
+        activeVaultProfile,
       });
       setActiveRunId(runId);
     } catch (e) {
@@ -367,12 +765,19 @@ export default function App() {
   };
 
   const checkAgyQuota = async () => {
-    setAgyQuota("Checking agy usage --json...");
+    setCheckingQuota(true);
+    setAgyQuotaError(null);
     try {
       const data = await invoke<Record<string, unknown>>("get_agy_quota");
-      setAgyQuota(JSON.stringify(data, null, 2));
+      const groups = parseAgyQuotaGroups(data);
+      setAgyQuotaGroups(groups);
+      setAgyQuotaRaw(JSON.stringify(data, null, 2));
+      setAgyQuotaCheckedAt(new Date().toLocaleTimeString([], { hour12: false }));
+      notify("Antigravity quota updated (0 tokens used).");
     } catch (e) {
-      setAgyQuota(String(e));
+      setAgyQuotaError(String(e));
+    } finally {
+      setCheckingQuota(false);
     }
   };
 
@@ -395,9 +800,21 @@ export default function App() {
   };
 
   const handleSaveSettings = async () => {
-    await invoke("save_settings", { newSettings: settings });
-    setShowSettings(false);
-    notify("Settings saved locally.");
+    try {
+      await invoke("save_settings", { newSettings: settings });
+      setShowSettings(false);
+      if (backend === "gemini-api" && settings.gemini_default_model) {
+        setModel(settings.gemini_default_model);
+      } else if (backend === "local" && settings.local_default_model) {
+        setModel(settings.local_default_model);
+      }
+      notify("Settings saved locally.");
+      if (settings.gemini_api_key.trim().length > 0) {
+        loadGeminiModels(true);
+      }
+    } catch (e) {
+      notify(`Save failed: ${String(e)}`);
+    }
   };
 
   const handleGenerateMcp = async () => {
@@ -437,6 +854,11 @@ export default function App() {
 
   const vramGbUsed = hw && hw.vram_total_mb > 0 ? (hw.vram_used_mb / 1024).toFixed(1) : null;
   const vramGbTotal = hw && hw.vram_total_mb > 0 ? (hw.vram_total_mb / 1024).toFixed(1) : null;
+
+  const freeGeminiModels = geminiModels.filter((m) => m.tier === "free");
+  const paidGeminiModels = geminiModels.filter((m) => m.tier === "paid");
+  const legacyGeminiModels = geminiModels.filter((m) => m.tier === "legacy");
+  const visibleGeminiModels = geminiFreeOnly ? freeGeminiModels : geminiModels;
 
   return (
     <div className="layout">
@@ -489,7 +911,7 @@ export default function App() {
           >
             <ExternalLink size={13} /> Gemini
           </button>
-          <button className="btn" onClick={refreshTelemetry} title="Refresh telemetry & hardware">
+          <button className="btn" onClick={refreshTelemetry} title="Refresh local telemetry & hardware">
             <RefreshCw size={13} />
           </button>
           <button className="btn" onClick={() => setShowSettings(true)} title="Settings">
@@ -500,86 +922,259 @@ export default function App() {
 
       <div className="workspace">
         <aside className="sidebar">
-          <div>
-            <div className="section-title">Gear / Backend</div>
+          <div className="sidebar-section">
+            <div className="section-title">1. Engine / Gear</div>
             <div className="gear-grid">
               <button
                 className={`gear-btn ${backend === "agy" ? "active" : ""}`}
                 onClick={() => switchBackend("agy")}
               >
-                Antigravity
+                <span>Antigravity</span>
+                <span className="gear-sub">Google AI Pro</span>
               </button>
               <button
                 className={`gear-btn ${backend === "claude" ? "active-claude" : ""}`}
                 onClick={() => switchBackend("claude")}
               >
-                Claude CLI
+                <span>Claude CLI</span>
+                <span className="gear-sub">Claude Pro</span>
               </button>
               <button
                 className={`gear-btn ${backend === "gemini-api" ? "active-gemini-api" : ""}`}
                 onClick={() => switchBackend("gemini-api")}
               >
-                Gemini API
+                <span>Gemini API</span>
+                <span className="gear-sub">Free Tier ($0)</span>
               </button>
               <button
                 className={`gear-btn ${backend === "local" ? "active-local" : ""}`}
                 onClick={() => switchBackend("local")}
               >
-                Local LLM
+                <span>Local LLM</span>
+                <span className="gear-sub">LM Studio</span>
               </button>
             </div>
+          </div>
 
-            <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-              <input
-                className="input"
-                list="model-suggestions"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="Model slug"
-              />
-              <datalist id="model-suggestions">
-                {modelChoices.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-              {(backend === "agy" || backend === "local") && (
+          <div className="sidebar-section">
+            <div className="section-title">
+              <span>2. Model</span>
+              <div style={{ display: "flex", gap: 4 }}>
                 <button
-                  className="btn"
-                  onClick={handleFetchModels}
-                  title="Fetch available models"
+                  className="btn btn-sm"
+                  onClick={() => setCustomModelMode((p) => !p)}
+                  title="Toggle dropdown vs custom slug"
                 >
-                  <RefreshCw size={12} />
+                  {customModelMode ? "Picker" : "Custom"}
                 </button>
-              )}
+                {(backend === "agy" || backend === "local" || backend === "gemini-api") && (
+                  <button
+                    className="btn btn-sm"
+                    disabled={loadingModels}
+                    onClick={handleFetchModels}
+                    title="Fetch live model list from server (0 tokens)"
+                  >
+                    <RefreshCw size={11} /> {loadingModels ? "..." : "Fetch"}
+                  </button>
+                )}
+              </div>
             </div>
 
+            {backend === "gemini-api" && !customModelMode ? (
+              <>
+                <select
+                  className="select"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                >
+                  {!visibleGeminiModels.some((m) => m.id === model) && (
+                    <option value={model}>{model} (current)</option>
+                  )}
+                  {freeGeminiModels.length > 0 && (
+                    <optgroup label="Free Tier ($0)">
+                      {freeGeminiModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name} ({m.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {!geminiFreeOnly && paidGeminiModels.length > 0 && (
+                    <optgroup label="Paid API Tier">
+                      {paidGeminiModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name} ({m.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {!geminiFreeOnly && legacyGeminiModels.length > 0 && (
+                    <optgroup label="Legacy">
+                      {legacyGeminiModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name} ({m.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+                <div className="toggle-row">
+                  <label className="toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={geminiFreeOnly}
+                      onChange={(e) => setGeminiFreeOnly(e.target.checked)}
+                    />
+                    <span>Show Free Tier ($0) only</span>
+                  </label>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() =>
+                      invoke("open_external_url", {
+                        url: "https://aistudio.google.com/rate-limit",
+                      })
+                    }
+                    title="View your live Free Tier limits in AI Studio"
+                  >
+                    <ExternalLink size={10} /> Limits
+                  </button>
+                </div>
+                {!settings.gemini_api_key.trim() && (
+                  <div style={{ fontSize: 11, color: "#fcd34d" }}>
+                    No Gemini API key saved yet. Click the gear icon (top right) to paste it.
+                  </div>
+                )}
+              </>
+            ) : !customModelMode ? (
+              <select
+                className="select"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+              >
+                {!modelChoices.includes(model) && <option value={model}>{model}</option>}
+                {modelChoices.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="input"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="Type exact model slug..."
+              />
+            )}
+
             {backend === "agy" && (
-              <div style={{ marginTop: 6 }}>
+              <>
                 <select
                   className="select"
                   value={effort}
                   onChange={(e) => setEffort(e.target.value)}
                 >
-                  <option value="auto">Effort: auto (use slug default)</option>
+                  <option value="auto">Effort: auto (model default)</option>
                   <option value="low">Effort: low</option>
                   <option value="medium">Effort: medium</option>
                   <option value="high">Effort: high</option>
                   <option value="xhigh">Effort: xhigh</option>
                   <option value="max">Effort: max</option>
                 </select>
-              </div>
+                <select
+                  className="select"
+                  value={agyMode}
+                  onChange={(e) => setAgyMode(e.target.value)}
+                  title="Antigravity CLI execution/permission mode"
+                >
+                  <option value="default">Mode: default (ask rules)</option>
+                  <option value="auto">Mode: auto (safe cmds auto)</option>
+                  <option value="accept-edits">Mode: accept-edits</option>
+                  <option value="plan">Mode: plan (outline first)</option>
+                  <option value="bypass">Mode: skip permissions (headless MCP)</option>
+                </select>
+              </>
             )}
           </div>
 
-          <div>
+          <div className="sidebar-section">
             <div className="section-title">
-              <span>Skills ({skills.length})</span>
+              <span>3. Live Quota (Manual)</span>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={checkingQuota}
+                onClick={checkAgyQuota}
+                title="Manually query agy usage --json (0 tokens consumed, never auto-polls)"
+              >
+                <Gauge size={11} /> {checkingQuota ? "Checking..." : "Check Quota"}
+              </button>
+            </div>
+
+            <div className="quota-card tabular">
+              {agyQuotaError ? (
+                <div style={{ fontSize: 11.5, color: "#fca5a5" }}>{agyQuotaError}</div>
+              ) : agyQuotaGroups.length > 0 ? (
+                <>
+                  {agyQuotaGroups.map((g) => (
+                    <div key={g.name}>
+                      <div className="quota-group-title">{g.name}</div>
+                      {g.buckets.map((b) => {
+                        const pct = Math.max(0, Math.min(100, Math.round(b.remaining_fraction * 100)));
+                        const label = b.window === "5h" ? "5-Hour" : b.window === "weekly" ? "Weekly" : b.name;
+                        const reset = formatResetCountdown(b.reset_time);
+                        return (
+                          <div key={b.id} className="quota-bar-row">
+                            <div className="quota-bar-meta">
+                              <span>
+                                {label}
+                                {reset ? ` · ${reset}` : ""}
+                              </span>
+                              <strong style={{ color: "var(--text)" }}>{pct}%</strong>
+                            </div>
+                            <div className="progress-track">
+                              <div className={fillClass(pct)} style={{ width: `${pct}%` }} />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                  <div className="toggle-row" style={{ marginTop: 2 }}>
+                    <span style={{ fontSize: 10.5 }}>
+                      Checked {agyQuotaCheckedAt} · 0 tok
+                    </span>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => setShowRawQuota((p) => !p)}
+                    >
+                      {showRawQuota ? "Hide JSON" : "Raw JSON"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.45 }}>
+                  Click <strong>Check Quota</strong> to pull your Antigravity 5h &amp; weekly meters.
+                  Never auto-refreshes; uses <strong>0 tokens</strong>.
+                </div>
+              )}
+
+              {showRawQuota && agyQuotaRaw && (
+                <pre className="log-box" style={{ maxHeight: 140, margin: 0 }}>
+                  {agyQuotaRaw}
+                </pre>
+              )}
+            </div>
+          </div>
+
+          <div className="sidebar-section">
+            <div className="section-title">
+              <span>4. Skills ({skills.length})</span>
               <span className="tabular">{activeSkills.length} active</span>
             </div>
             {skills.length === 0 ? (
               <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                No skills found in <code>.agents/skills/</code>. Add one in the{" "}
-                <strong>Skills</strong> tab or copy from <code>skills.example/</code>.
+                No skills in <code>.agents/skills/</code> yet. Create one in the{" "}
+                <strong>Skills</strong> tab.
               </div>
             ) : (
               <div className="skill-list">
@@ -597,49 +1192,75 @@ export default function App() {
             )}
           </div>
 
-          <div>
+          <div className="sidebar-section">
             <div className="section-title">
-              <span>Pools (5h / 7d)</span>
-              <button
-                className="btn"
-                style={{ padding: "2px 6px", fontSize: 10.5 }}
-                onClick={checkAgyQuota}
-              >
-                agy quota
+              <span>5. Attached MCPs ({mcpServers.length})</span>
+              <button className="btn btn-sm" onClick={() => setTab("mcp")}>
+                <Plug size={10} /> Manage
               </button>
             </div>
-            {usage.length === 0 ? (
-              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>No runs logged yet.</div>
+            {mcpServers.length === 0 ? (
+              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                No MCPs attached. Add <strong>Agent Browser</strong> or <strong>Blender</strong> in
+                the <strong>MCP</strong> tab.
+              </div>
             ) : (
-              usage.map((u) => (
-                <div key={u.pool} className="usage-card tabular">
-                  <div className="usage-card-head">
-                    <span className={poolClass(u.pool)}>{poolLabel(u.pool)}</span>
-                    <span style={{ color: "var(--muted)" }}>
-                      {u.avg_duration_sec.toFixed(1)}s avg
-                    </span>
-                  </div>
-                  <div className="usage-row">
-                    <span>5h</span>
-                    <span>
-                      {u.runs_5h} runs • {u.tokens_5h.toLocaleString()} tok
-                    </span>
-                  </div>
-                  <div className="usage-row">
-                    <span>7d</span>
-                    <span>
-                      {u.runs_7d} runs • {u.tokens_7d.toLocaleString()} tok
-                    </span>
-                  </div>
-                </div>
-              ))
+              <div className="skill-list">
+                {mcpServers.map((m) => (
+                  <button
+                    key={m.id}
+                    title={`${m.name}: ${m.command} ${m.args.join(" ")}`}
+                    className={`mcp-pill ${activeMcps.includes(m.id) ? "active" : ""}`}
+                    onClick={() => toggleMcp(m.id)}
+                  >
+                    @{m.id}
+                  </button>
+                ))}
+              </div>
             )}
-            {agyQuota && (
-              <pre className="log-box" style={{ maxHeight: 140, marginTop: 6 }}>
-                {agyQuota}
-              </pre>
+            {vaultEntries.some((v) => v.kind === "oauth_profile") && (
+              <div style={{ marginTop: 4 }}>
+                <div style={{ fontSize: 10.5, color: "var(--muted)", marginBottom: 3 }}>
+                  Browser Session Profile (Zero-Password)
+                </div>
+                <select
+                  className="select"
+                  value={activeVaultProfile}
+                  onChange={(e) => setActiveVaultProfile(e.target.value)}
+                >
+                  <option value="">None (fresh incognito session)</option>
+                  {vaultEntries
+                    .filter((v) => v.kind === "oauth_profile")
+                    .map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label} ({v.id})
+                      </option>
+                    ))}
+                </select>
+              </div>
             )}
           </div>
+
+          {usage.length > 0 && (
+            <div className="sidebar-section">
+              <div className="section-title">
+                <span>Local Run Totals (5h)</span>
+                <button className="btn btn-sm" onClick={() => setTab("telemetry")}>
+                  Details
+                </button>
+              </div>
+              <div className="usage-card tabular">
+                {usage.map((u) => (
+                  <div key={u.pool} className="usage-row" style={{ alignItems: "center" }}>
+                    <span className={poolClass(u.pool)}>{poolLabel(u.pool)}</span>
+                    <span>
+                      {u.runs_5h} runs · {u.tokens_5h.toLocaleString()} tok
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </aside>
 
         <main className="main">
@@ -666,10 +1287,21 @@ export default function App() {
               className={`tab-btn ${tab === "mcp" ? "active" : ""}`}
               onClick={() => setTab("mcp")}
             >
-              <Network size={13} /> MCP Bridge
+              <Network size={13} /> MCP Tools
               {mcpStatus.running && (
                 <span className="status-pill status-done" style={{ marginLeft: 2 }}>
                   LIVE
+                </span>
+              )}
+            </button>
+            <button
+              className={`tab-btn ${tab === "vault" ? "active" : ""}`}
+              onClick={() => setTab("vault")}
+            >
+              <Shield size={13} /> Secret Vault
+              {vaultEntries.length > 0 && (
+                <span className="status-pill" style={{ background: "var(--bg)", marginLeft: 2 }}>
+                  {vaultEntries.length}
                 </span>
               )}
             </button>
@@ -697,16 +1329,14 @@ export default function App() {
                     <span className="tabular">{lastStats}</span>
                     {steps.length > 0 && (
                       <button
-                        className="btn"
-                        style={{ padding: "2px 7px", fontSize: 11 }}
+                        className="btn btn-sm"
                         onClick={() => setShowSteps((p) => !p)}
                       >
                         {showSteps ? "Hide steps" : `Steps (${steps.length})`}
                       </button>
                     )}
                     <button
-                      className="btn"
-                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      className="btn btn-sm"
                       onClick={async () => {
                         await navigator.clipboard.writeText(output);
                         notify("Output copied.");
@@ -715,8 +1345,7 @@ export default function App() {
                       <Copy size={11} /> Copy
                     </button>
                     <button
-                      className="btn"
-                      style={{ padding: "2px 7px", fontSize: 11 }}
+                      className="btn btn-sm"
                       onClick={() => {
                         setOutput("");
                         setSteps([]);
@@ -756,7 +1385,7 @@ export default function App() {
                       handleRun();
                     }
                   }}
-                  placeholder="Write your prompt... (Ctrl+Enter to run on selected gear)"
+                  placeholder={`Ask ${backend} (${model})... Press Ctrl+Enter to run`}
                 />
                 {activeRunId ? (
                   <button className="btn btn-danger" onClick={handleCancel}>
@@ -776,8 +1405,11 @@ export default function App() {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <h3 style={{ margin: 0 }}>Split Quota Pool Telemetry</h3>
                 <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn btn-primary" disabled={checkingQuota} onClick={checkAgyQuota}>
+                    <Gauge size={13} /> {checkingQuota ? "Checking..." : "Check Antigravity Quota (0 tok)"}
+                  </button>
                   <button className="btn" onClick={refreshTelemetry}>
-                    <RefreshCw size={13} /> Refresh
+                    <RefreshCw size={13} /> Refresh Local DB
                   </button>
                   <button className="btn btn-danger" onClick={handleClearHistory}>
                     <Trash2 size={13} /> Clear History
@@ -868,7 +1500,9 @@ export default function App() {
             <div className="panel-scroll">
               <div className="skills-grid">
                 <div className="card">
-                  <div className="section-title">Workspace Skills (.agents/skills/)</div>
+                  <div className="section-title" style={{ marginBottom: 8 }}>
+                    Workspace Skills (.agents/skills/)
+                  </div>
                   {skills.length === 0 ? (
                     <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
                       Select a project folder containing <code>.agents/skills/</code>, or create a
@@ -918,7 +1552,9 @@ export default function App() {
                 </div>
 
                 <div className="card">
-                  <div className="section-title">Create New Skill</div>
+                  <div className="section-title" style={{ marginBottom: 8 }}>
+                    Create New Skill
+                  </div>
                   <div className="field" style={{ marginBottom: 8 }}>
                     <label>Name (slug)</label>
                     <input
@@ -954,7 +1590,7 @@ export default function App() {
 
               {selectedSkill && (
                 <div className="card">
-                  <div className="section-title">
+                  <div className="section-title" style={{ marginBottom: 8 }}>
                     <span>Preview: /{selectedSkill.name}</span>
                     <span style={{ fontSize: 11 }}>{selectedSkill.dir}</span>
                   </div>
@@ -968,6 +1604,164 @@ export default function App() {
 
           {tab === "mcp" && (
             <div className="panel-scroll">
+              <div className="card">
+                <div className="section-title" style={{ marginBottom: 10 }}>
+                  <span>Unified MCP Attachments (Shared Across All 4 Gears)</span>
+                  <span className="tabular">{activeMcps.length} active</span>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12, lineHeight: 1.45 }}>
+                  Attach local stdio MCP servers once in CClutch Break. Active <code>@server</code>{" "}
+                  pills sync into <code>.agents/mcp_config.json</code> for Antigravity, pass via{" "}
+                  <code>--mcp-config</code> for Claude CLI, and connect directly over JSON-RPC 2.0
+                  stdio for <strong>Gemini API</strong> and <strong>Local LLM</strong>.
+                </div>
+
+                <div className="section-title" style={{ marginBottom: 6 }}>
+                  One-Click Presets
+                </div>
+                <div className="preset-grid" style={{ marginBottom: 14 }}>
+                  {MCP_PRESETS.map((p) => {
+                    const already = mcpServers.some((s) => s.id === p.id);
+                    return (
+                      <div key={p.id} className="usage-card">
+                        <div className="usage-card-head">
+                          <strong>{p.name}</strong>
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={already}
+                            onClick={() => handleAddPresetMcp(p)}
+                          >
+                            {already ? "Added" : "+ Attach"}
+                          </button>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 5 }}>
+                          {p.description}
+                        </div>
+                        <div style={{ fontSize: 10.5, color: "#7dd3fc" }}>
+                          <code>{p.install_hint}</code>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="section-title" style={{ marginBottom: 6 }}>
+                  Your Attached Servers ({mcpServers.length})
+                </div>
+                {mcpServers.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12 }}>
+                    No servers attached yet. Click a preset above or add a custom stdio server below.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
+                    {mcpServers.map((s) => {
+                      const testRes = mcpTestResults[s.id];
+                      const isActive = activeMcps.includes(s.id);
+                      return (
+                        <div key={s.id} className="usage-card">
+                          <div className="usage-card-head">
+                            <div>
+                              <strong>@{s.id}</strong>{" "}
+                              <span style={{ color: "var(--muted)" }}>— {s.name}</span>
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                className={`mcp-pill ${isActive ? "active" : ""}`}
+                                onClick={() => toggleMcp(s.id)}
+                              >
+                                {isActive ? "Active" : "Enable"}
+                              </button>
+                              <button
+                                className="btn btn-sm"
+                                disabled={testingMcpId === s.id}
+                                onClick={() => handleTestMcp(s)}
+                              >
+                                {testingMcpId === s.id ? "Testing..." : "Test Tools"}
+                              </button>
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => handleRemoveMcp(s.id)}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                            Command: <code>{s.command} {s.args.join(" ")}</code>
+                          </div>
+                          {testRes && (
+                            <div
+                              style={{
+                                marginTop: 6,
+                                fontSize: 11,
+                                color: testRes.ok ? "#86efac" : "#fca5a5",
+                              }}
+                            >
+                              {testRes.ok
+                                ? `Connected · ${testRes.tool_count} tools: ${testRes.tool_names.slice(0, 10).join(", ")}${testRes.tool_names.length > 10 ? "..." : ""}`
+                                : `Error: ${testRes.error}`}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="section-title" style={{ marginBottom: 6 }}>
+                  Add Custom Stdio MCP Server
+                </div>
+                <div className="form-grid" style={{ marginBottom: 8 }}>
+                  <div className="field">
+                    <label>Server ID (lowercase slug)</label>
+                    <input
+                      className="input"
+                      value={newMcpId}
+                      onChange={(e) => setNewMcpId(e.target.value)}
+                      placeholder="e.g. filesystem"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Display Name</label>
+                    <input
+                      className="input"
+                      value={newMcpName}
+                      onChange={(e) => setNewMcpName(e.target.value)}
+                      placeholder="e.g. Local Filesystem MCP"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Executable Command</label>
+                    <input
+                      className="input"
+                      value={newMcpCmd}
+                      onChange={(e) => setNewMcpCmd(e.target.value)}
+                      placeholder="e.g. npx or uvx or agent-browser"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Arguments (space-separated)</label>
+                    <input
+                      className="input"
+                      value={newMcpArgs}
+                      onChange={(e) => setNewMcpArgs(e.target.value)}
+                      placeholder="e.g. mcp or -y @modelcontextprotocol/server-..."
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input
+                    className="input"
+                    value={newMcpDesc}
+                    onChange={(e) => setNewMcpDesc(e.target.value)}
+                    placeholder="Short description (optional)"
+                  />
+                  <button className="btn btn-primary" onClick={handleAddCustomMcp}>
+                    <Plus size={13} /> Add Server
+                  </button>
+                </div>
+              </div>
+
               <div className="notice">
                 <strong>Private Local Setup (Zero Secrets on GitHub):</strong> CClutch Break
                 generates your FastMCP 4 + GitHub OAuth bridge (<code>agent_router.py</code>,{" "}
@@ -980,7 +1774,7 @@ export default function App() {
               </div>
 
               <div className="card">
-                <div className="section-title">
+                <div className="section-title" style={{ marginBottom: 10 }}>
                   <span>MCP Bridge Wizard (FastMCP 4 + Streamable HTTP)</span>
                   <span className={`status-pill ${mcpStatus.running ? "status-done" : "status-cancelled"}`}>
                     {mcpStatus.running ? "Running" : mcpStatus.generated ? "Generated" : "Not set up"}
@@ -1089,7 +1883,7 @@ export default function App() {
                     />
                   </div>
                   <div className="field">
-                    <label>Local LLM Model & Max Tokens</label>
+                    <label>Local LLM Model &amp; Max Tokens</label>
                     <div style={{ display: "flex", gap: 6 }}>
                       <input
                         className="input"
@@ -1114,7 +1908,7 @@ export default function App() {
 
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
                   <button className="btn btn-primary" onClick={handleGenerateMcp}>
-                    Save & Generate Local Bridge
+                    Save &amp; Generate Local Bridge
                   </button>
                   {mcpStatus.running ? (
                     <button className="btn btn-danger" onClick={handleStopMcp}>
@@ -1151,11 +1945,10 @@ First-time setup inside that folder:
               </div>
 
               <div className="card">
-                <div className="section-title">
+                <div className="section-title" style={{ marginBottom: 8 }}>
                   <span>Bridge Process Logs</span>
                   <button
-                    className="btn"
-                    style={{ padding: "2px 6px", fontSize: 10.5 }}
+                    className="btn btn-sm"
                     onClick={() => setMcpLogs([])}
                   >
                     Clear
@@ -1166,6 +1959,227 @@ First-time setup inside that folder:
                     ? mcpLogs.join("\n")
                     : "No bridge logs yet. Click Generate, install requirements.txt once, then Start Bridge."}
                 </pre>
+              </div>
+            </div>
+          )}
+          {tab === "vault" && (
+            <div className="panel-scroll">
+              <div className="notice">
+                <strong>Zero-Knowledge Browser Vault (AI Never Sees Your Passwords):</strong>
+                <br />• <strong>Google / ElevenLabs / 2FA Accounts (OAuth Profiles):</strong>{" "}
+                Creates an isolated local Chrome profile inside your OS app data folder. Click{" "}
+                <strong>Open Browser to Sign In</strong> to log in manually once with Google/2FA—the
+                AI reuses that authenticated session without ever seeing your email, password, or
+                2FA codes.
+                <br />• <strong>Username + Password Sites (Encrypted Auth Vault):</strong> Pipes
+                your password directly over <code>stdin</code> into{" "}
+                <code>agent-browser auth save</code> encrypted with a local 256-bit key. CClutch
+                Break never stores your password, and the AI only references the alias (
+                <code>auth login &lt;id&gt;</code>).
+              </div>
+
+              <div className="card">
+                <div className="section-title" style={{ marginBottom: 8 }}>
+                  Quick-Add OAuth / Google SSO Profiles
+                </div>
+                <div className="preset-grid">
+                  {VAULT_OAUTH_PRESETS.map((p) => {
+                    const exists = vaultEntries.some((v) => v.id === p.id);
+                    return (
+                      <div key={p.id} className="usage-card">
+                        <div className="usage-card-head">
+                          <strong>{p.label}</strong>
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={exists}
+                            onClick={() => handleCreateOauthPreset(p)}
+                          >
+                            {exists ? "Added" : "+ Create"}
+                          </button>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>{p.notes}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="section-title" style={{ marginBottom: 8 }}>
+                  Saved Vault Accounts ({vaultEntries.length})
+                </div>
+                {vaultEntries.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                    No accounts saved yet. Add <strong>Google + ElevenLabs</strong> above or create
+                    a custom entry below.
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {vaultEntries.map((v) => {
+                      const isOauth = v.kind === "oauth_profile";
+                      const isSelected = activeVaultProfile === v.id;
+                      return (
+                        <div key={v.id} className="usage-card">
+                          <div className="usage-card-head">
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <strong>{v.label}</strong>
+                              <span
+                                className={`status-pill ${
+                                  isOauth ? "status-running" : "status-done"
+                                }`}
+                              >
+                                {isOauth ? "OAUTH PROFILE" : "AUTH VAULT"}
+                              </span>
+                              <code>{v.id}</code>
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              {isOauth && (
+                                <>
+                                  <button
+                                    className={`mcp-pill ${isSelected ? "active" : ""}`}
+                                    onClick={() =>
+                                      setActiveVaultProfile(isSelected ? "" : v.id)
+                                    }
+                                  >
+                                    {isSelected ? "Active Session" : "Use Session"}
+                                  </button>
+                                  <button
+                                    className="btn btn-sm btn-primary"
+                                    disabled={openingVaultId === v.id}
+                                    onClick={() => handleOpenVaultLogin(v.id)}
+                                  >
+                                    <ExternalLink size={11} />{" "}
+                                    {openingVaultId === v.id
+                                      ? "Opening..."
+                                      : "Open Browser to Sign In"}
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => handleDeleteVaultEntry(v.id)}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                            URL: <code>{v.url}</code>
+                            {v.notes ? ` · ${v.notes}` : ""}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="skills-grid">
+                <div className="card">
+                  <div className="section-title" style={{ marginBottom: 8 }}>
+                    Add Custom OAuth / SSO Browser Profile
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Profile ID (slug)</label>
+                    <input
+                      className="input"
+                      value={oauthId}
+                      onChange={(e) => setOauthId(e.target.value)}
+                      placeholder="e.g. figma-google"
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Display Name</label>
+                    <input
+                      className="input"
+                      value={oauthLabel}
+                      onChange={(e) => setOauthLabel(e.target.value)}
+                      placeholder="e.g. Figma (Google SSO)"
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Sign-In URL (HTTPS)</label>
+                    <input
+                      className="input"
+                      value={oauthUrl}
+                      onChange={(e) => setOauthUrl(e.target.value)}
+                      placeholder="https://..."
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 10 }}>
+                    <label>Notes (optional)</label>
+                    <input
+                      className="input"
+                      value={oauthNotes}
+                      onChange={(e) => setOauthNotes(e.target.value)}
+                      placeholder="e.g. Uses Google OAuth"
+                    />
+                  </div>
+                  <button className="btn btn-primary" onClick={handleCreateCustomOauth}>
+                    <Plus size={13} /> Create OAuth Profile
+                  </button>
+                </div>
+
+                <div className="card">
+                  <div className="section-title" style={{ marginBottom: 8 }}>
+                    Add Encrypted Password Login (Non-OAuth Sites)
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Login Alias (slug the AI calls)</label>
+                    <input
+                      className="input"
+                      value={pwId}
+                      onChange={(e) => setPwId(e.target.value)}
+                      placeholder="e.g. my-portal"
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Display Name</label>
+                    <input
+                      className="input"
+                      value={pwLabel}
+                      onChange={(e) => setPwLabel(e.target.value)}
+                      placeholder="e.g. Staging Dashboard"
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 8 }}>
+                    <label>Login Page URL (HTTPS)</label>
+                    <input
+                      className="input"
+                      value={pwUrl}
+                      onChange={(e) => setPwUrl(e.target.value)}
+                      placeholder="https://app.example.com/login"
+                    />
+                  </div>
+                  <div className="form-grid" style={{ marginBottom: 10 }}>
+                    <div className="field">
+                      <label>Username / Email</label>
+                      <input
+                        className="input"
+                        value={pwUser}
+                        onChange={(e) => setPwUser(e.target.value)}
+                        placeholder="user@example.com"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Password (piped via stdin, never stored in app)</label>
+                      <input
+                        className="input"
+                        type="password"
+                        value={pwSecret}
+                        onChange={(e) => setPwSecret(e.target.value)}
+                        placeholder="••••••••"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-primary"
+                    disabled={savingPw}
+                    onClick={handleSaveVaultPassword}
+                  >
+                    <Shield size={13} /> {savingPw ? "Encrypting..." : "Save to Auth Vault"}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1221,7 +2235,7 @@ First-time setup inside that folder:
               />
             </div>
             <div className="field">
-              <label>Default Gemini API Model</label>
+              <label>Default Gemini API Model (Free Tier recommended: gemini-helium)</label>
               <input
                 className="input"
                 value={settings.gemini_default_model}

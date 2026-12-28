@@ -1,5 +1,5 @@
 export type Backend = "agy" | "claude" | "gemini-api" | "local";
-export type Tab = "run" | "telemetry" | "skills" | "mcp";
+export type Tab = "run" | "telemetry" | "skills" | "mcp" | "vault";
 
 export interface Skill {
   name: string;
@@ -113,3 +113,53 @@ export type RunEvent =
     }
   | { kind: "cancelled"; run_id: string; duration_sec: number }
   | { kind: "error"; run_id: string; message: string };
+
+export interface GeminiModelInfo {
+  id: string;
+  display_name: string;
+  tier: "free" | "paid" | "legacy" | string;
+  input_token_limit: number;
+}
+
+export interface AgyQuotaBucket {
+  id: string;
+  name: string;
+  window: string;
+  remaining_fraction: number;
+  reset_time?: string;
+  description?: string;
+}
+
+export interface AgyQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: AgyQuotaBucket[];
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled_by_default: boolean;
+}
+
+export interface McpTestResult {
+  server_id: string;
+  ok: boolean;
+  tool_count: number;
+  tool_names: string[];
+  error?: string | null;
+}
+
+export interface VaultEntry {
+  id: string;
+  label: string;
+  kind: "oauth_profile" | "auth_vault" | string;
+  url: string;
+  notes: string;
+  created_at: string;
+}
+

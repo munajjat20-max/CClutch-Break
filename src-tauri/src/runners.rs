@@ -1,4 +1,6 @@
+use crate::mcp_client::McpSession;
 use futures_util::StreamExt;
+use std::collections::{BTreeMap, HashMap};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -55,6 +57,14 @@ pub struct RunMetrics {
 }
 
 #[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+pub struct GeminiModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub tier: String, // "free", "paid", or "legacy"
+    pub input_token_limit: i64,
+}
+
 pub struct HardwareStats {
     pub gpu_name: String,
     pub vram_used_mb: i64,
@@ -100,6 +110,15 @@ pub fn validate_effort(raw: &str) -> Result<String, String> {
         "" | "auto" => Ok("auto".into()),
         "low" | "medium" | "high" | "xhigh" | "max" => Ok(trimmed.to_string()),
         _ => Err(format!("Invalid effort level '{trimmed}'.")),
+    }
+}
+
+pub fn validate_agy_mode(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" | "default" => Ok("default".into()),
+        "auto" | "accept-edits" | "plan" | "bypass" => Ok(trimmed.to_string()),
+        _ => Err(format!("Invalid Antigravity mode '{trimmed}'.")),
     }
 }
 
@@ -159,6 +178,36 @@ pub fn spawn_cli(program: &str, args: &[String], cwd: &Path) -> Result<Child, St
                 make_command(program, args, cwd, true)
                     .spawn()
                     .map_err(|e| format!("Failed to spawn '{program}': {first_err} (cmd fallback: {e})"))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(format!("Failed to spawn '{program}': {first_err}"))
+            }
+        }
+    }
+}
+
+pub fn spawn_cli_with_env(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &HashMap<String, String>,
+) -> Result<Child, String> {
+    let attempt = |use_shim: bool| {
+        let mut cmd = make_command(program, args, cwd, use_shim);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
+    };
+    match attempt(false) {
+        Ok(child) => Ok(child),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                attempt(true).map_err(|e| {
+                    format!("Failed to spawn '{program}': {first_err} (cmd fallback: {e})")
+                })
             }
             #[cfg(not(windows))]
             {
@@ -430,6 +479,9 @@ pub async fn run_cli_stream(
     binary: &str,
     model: &str,
     effort: &str,
+    agy_mode: &str,
+    claude_mcp_config: Option<&Path>,
+    extra_env: &HashMap<String, String>,
     prompt: &str,
     cwd: &Path,
     mut cancel_rx: oneshot::Receiver<()>,
@@ -437,6 +489,7 @@ pub async fn run_cli_stream(
     let binary = validate_binary_path("CLI binary", binary)?;
     let model = validate_model_slug(model)?;
     let effort = validate_effort(effort)?;
+    let agy_mode = validate_agy_mode(agy_mode)?;
     let start = Instant::now();
     let mut args: Vec<String> = match backend {
         "claude" => vec![
@@ -459,12 +512,29 @@ pub async fn run_cli_stream(
         args.push("--model".into());
         args.push(model.trim().to_string());
     }
-    if backend == "agy" && !effort.trim().is_empty() && effort.trim() != "auto" {
-        args.push("--effort".into());
-        args.push(effort.trim().to_string());
+    if backend == "agy" {
+        if !effort.trim().is_empty() && effort.trim() != "auto" {
+            args.push("--effort".into());
+            args.push(effort.trim().to_string());
+        }
+        match agy_mode.as_str() {
+            "auto" | "accept-edits" | "plan" => {
+                args.push(format!("--mode={agy_mode}"));
+            }
+            "bypass" => {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            _ => {}
+        }
+    }
+    if backend == "claude" {
+        if let Some(mcp_path) = claude_mcp_config {
+            args.push("--mcp-config".into());
+            args.push(mcp_path.to_string_lossy().to_string());
+        }
     }
 
-    let mut child = spawn_cli(&binary, &args, cwd)?;
+    let mut child = spawn_cli_with_env(&binary, &args, cwd, extra_env)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = if backend == "agy" {
@@ -600,6 +670,7 @@ pub async fn run_lm_studio_stream(
     model: &str,
     system_prompt: &str,
     prompt: &str,
+    mut mcp_session: Option<McpSession>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunMetrics, String> {
     let start = Instant::now();
@@ -608,87 +679,198 @@ pub async fn run_lm_studio_stream(
     let url = format!("{safe_base}/v1/chat/completions");
     let client = reqwest::Client::new();
 
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
+    let mut messages: Vec<Value> = vec![
+        serde_json::json!({ "role": "system", "content": system_prompt }),
+        serde_json::json!({ "role": "user", "content": prompt }),
+    ];
+
+    let openai_tools = mcp_session
+        .as_ref()
+        .map(|s| s.openai_tools())
+        .unwrap_or_default();
+
+    let (mut total_in, mut total_out) = (0i64, 0i64);
+    let max_turns = 8usize;
+
+    for _turn in 0..max_turns {
+        let mut payload = serde_json::json!({
             "model": safe_model,
             "stream": true,
             "stream_options": { "include_usage": true },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": prompt }
-            ]
-        }))
-        .send()
-        .await
-        .map_err(|e| format!("Local server unreachable at {url}: {e}"))?;
+            "messages": messages,
+        });
+        if !openai_tools.is_empty() {
+            payload["tools"] = Value::Array(openai_tools.clone());
+        }
 
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Local server error: {body}"));
-    }
+        let resp = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Local server unreachable at {url}: {e}"))?;
 
-    let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
-    let (mut in_tok, mut out_tok) = (0i64, 0i64);
-
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                return Ok(RunMetrics {
-                    duration_sec: start.elapsed().as_secs_f64(),
-                    in_tok,
-                    out_tok,
-                    think_tok: 0,
-                    cache_tok: 0,
-                    conversation_id: String::new(),
-                    cancelled: true,
-                });
+        if !resp.status().is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            if let Some(s) = mcp_session.take() {
+                s.close_all().await;
             }
-            item = stream.next() => {
-                match item {
-                    Some(Ok(bytes)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buffer.find('\n') {
-                            let line = buffer[..pos].trim().to_string();
-                            buffer = buffer[pos + 1..].to_string();
-                            if let Some(data) = line.strip_prefix("data:") {
-                                let data = data.trim();
-                                if data == "[DONE]" {
-                                    break;
-                                }
-                                if let Ok(json) = serde_json::from_str::<Value>(data) {
-                                    if let Some(delta) = json["choices"][0]["delta"]["content"].as_str() {
-                                        if !delta.is_empty() {
-                                            let _ = app.emit("run-event", RunEvent::Chunk {
-                                                run_id: run_id.into(),
-                                                text: delta.to_string(),
-                                            });
-                                        }
+            return Err(format!("Local server error: {body}"));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut turn_text = String::new();
+        let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let (mut turn_in, mut turn_out) = (0i64, 0i64);
+
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    if let Some(s) = mcp_session.take() {
+                        s.close_all().await;
+                    }
+                    return Ok(RunMetrics {
+                        duration_sec: start.elapsed().as_secs_f64(),
+                        in_tok: total_in + turn_in,
+                        out_tok: total_out + turn_out,
+                        think_tok: 0,
+                        cache_tok: 0,
+                        conversation_id: String::new(),
+                        cancelled: true,
+                    });
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(bytes)) => {
+                            buffer.push_str(&String::from_utf8_lossy(&bytes));
+                            while let Some(pos) = buffer.find('\n') {
+                                let line = buffer[..pos].trim().to_string();
+                                buffer = buffer[pos + 1..].to_string();
+                                if let Some(data) = line.strip_prefix("data:") {
+                                    let data = data.trim();
+                                    if data == "[DONE]" {
+                                        break;
                                     }
-                                    if let Some(u) = json.get("usage") {
-                                        if let Some(p) = u.get("prompt_tokens").and_then(|v| v.as_i64()) {
-                                            in_tok = p;
+                                    if let Ok(json) = serde_json::from_str::<Value>(data) {
+                                        let delta = &json["choices"][0]["delta"];
+                                        if let Some(text) = delta["content"].as_str() {
+                                            if !text.is_empty() {
+                                                turn_text.push_str(text);
+                                                let _ = app.emit("run-event", RunEvent::Chunk {
+                                                    run_id: run_id.into(),
+                                                    text: text.to_string(),
+                                                });
+                                            }
                                         }
-                                        if let Some(c) = u.get("completion_tokens").and_then(|v| v.as_i64()) {
-                                            out_tok = c;
+                                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                                            for tc in tcs {
+                                                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                                let entry = pending_calls.entry(idx).or_insert_with(|| {
+                                                    (format!("call_{idx}"), String::new(), String::new())
+                                                });
+                                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                                    if !id.is_empty() {
+                                                        entry.0 = id.to_string();
+                                                    }
+                                                }
+                                                if let Some(fn_obj) = tc.get("function") {
+                                                    if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) {
+                                                        entry.1.push_str(name);
+                                                    }
+                                                    if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str()) {
+                                                        entry.2.push_str(args);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(u) = json.get("usage") {
+                                            if let Some(p) = u.get("prompt_tokens").and_then(|v| v.as_i64()) {
+                                                turn_in = p;
+                                            }
+                                            if let Some(c) = u.get("completion_tokens").and_then(|v| v.as_i64()) {
+                                                turn_out = c;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        Some(Err(e)) => {
+                            if let Some(s) = mcp_session.take() {
+                                s.close_all().await;
+                            }
+                            return Err(format!("SSE error: {e}"));
+                        }
+                        None => break,
                     }
-                    Some(Err(e)) => return Err(format!("SSE error: {e}")),
-                    None => break,
                 }
+            }
+        }
+
+        total_in += turn_in;
+        total_out += turn_out;
+
+        if pending_calls.is_empty() || mcp_session.is_none() {
+            break;
+        }
+
+        let tool_calls_json: Vec<Value> = pending_calls
+            .values()
+            .map(|(id, name, args)| {
+                serde_json::json!({
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": args }
+                })
+            })
+            .collect();
+
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": if turn_text.is_empty() { Value::Null } else { Value::String(turn_text) },
+            "tool_calls": tool_calls_json
+        }));
+
+        if let Some(session) = mcp_session.as_mut() {
+            for (call_id, name, raw_args) in pending_calls.values() {
+                let _ = app.emit(
+                    "run-event",
+                    RunEvent::Step {
+                        run_id: run_id.into(),
+                        label: "mcp".into(),
+                        detail: name.clone(),
+                        state: "ACTIVE".into(),
+                    },
+                );
+                let parsed_args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+                let result_text = session.call_exposed_tool(name, parsed_args).await;
+                let _ = app.emit(
+                    "run-event",
+                    RunEvent::Step {
+                        run_id: run_id.into(),
+                        label: "mcp".into(),
+                        detail: format!("{name} (done)"),
+                        state: "DONE".into(),
+                    },
+                );
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": result_text
+                }));
             }
         }
     }
 
+    if let Some(s) = mcp_session.take() {
+        s.close_all().await;
+    }
+
     Ok(RunMetrics {
         duration_sec: start.elapsed().as_secs_f64(),
-        in_tok,
-        out_tok,
+        in_tok: total_in,
+        out_tok: total_out,
         think_tok: 0,
         cache_tok: 0,
         conversation_id: String::new(),
@@ -703,18 +885,25 @@ pub async fn run_gemini_api_stream(
     model: &str,
     system_prompt: &str,
     prompt: &str,
+    mut mcp_session: Option<McpSession>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunMetrics, String> {
     if api_key.trim().is_empty() {
+        if let Some(s) = mcp_session.take() {
+            s.close_all().await;
+        }
         return Err("Gemini API key is empty. Add your local key under Settings.".into());
     }
     let start = Instant::now();
     let validated = validate_model_slug(model)?;
     if validated.contains('/') {
+        if let Some(s) = mcp_session.take() {
+            s.close_all().await;
+        }
         return Err("Gemini API model slug cannot contain '/'.".into());
     }
     let slug = if validated == "default" {
-        "gemini-2.5-flash".to_string()
+        "gemini-helium".to_string()
     } else {
         validated
     };
@@ -723,102 +912,196 @@ pub async fn run_gemini_api_stream(
     );
     let client = reqwest::Client::new();
 
-    let mut payload = serde_json::json!({
-        "contents": [{
-            "role": "user",
-            "parts": [{ "text": prompt }]
-        }]
-    });
-    if !system_prompt.trim().is_empty() {
-        payload["systemInstruction"] = serde_json::json!({
-            "parts": [{ "text": system_prompt }]
-        });
-    }
+    let mut contents: Vec<Value> = vec![serde_json::json!({
+        "role": "user",
+        "parts": [{ "text": prompt }]
+    })];
 
-    let resp = client
-        .post(&url)
-        .header("x-goog-api-key", api_key.trim())
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("Gemini API request failed: {e}"))?;
+    let func_decls = mcp_session
+        .as_ref()
+        .map(|s| s.gemini_function_declarations())
+        .unwrap_or_default();
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Gemini API HTTP {status}: {body}"));
-    }
+    let (mut total_in, mut total_out, mut total_think, mut total_cache) = (0i64, 0i64, 0i64, 0i64);
+    let max_turns = 8usize;
 
-    let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
-    let (mut in_tok, mut out_tok, mut think_tok, mut cache_tok) = (0i64, 0i64, 0i64, 0i64);
+    for _turn in 0..max_turns {
+        let mut payload = serde_json::json!({ "contents": contents });
+        if !system_prompt.trim().is_empty() {
+            payload["systemInstruction"] = serde_json::json!({
+                "parts": [{ "text": system_prompt }]
+            });
+        }
+        if !func_decls.is_empty() {
+            payload["tools"] = serde_json::json!([{
+                "functionDeclarations": func_decls
+            }]);
+        }
 
-    loop {
-        tokio::select! {
-            _ = &mut cancel_rx => {
-                return Ok(RunMetrics {
-                    duration_sec: start.elapsed().as_secs_f64(),
-                    in_tok,
-                    out_tok,
-                    think_tok,
-                    cache_tok,
-                    conversation_id: String::new(),
-                    cancelled: true,
-                });
+        let resp = client
+            .post(&url)
+            .header("x-goog-api-key", api_key.trim())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini API request failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if let Some(s) = mcp_session.take() {
+                s.close_all().await;
             }
-            item = stream.next() => {
-                match item {
-                    Some(Ok(bytes)) => {
-                        buffer.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buffer.find('\n') {
-                            let line = buffer[..pos].trim().to_string();
-                            buffer = buffer[pos + 1..].to_string();
-                            if let Some(data) = line.strip_prefix("data:") {
-                                let data = data.trim();
-                                if let Ok(json) = serde_json::from_str::<Value>(data) {
-                                    if let Some(parts) = json["candidates"][0]["content"]["parts"].as_array() {
-                                        for part in parts {
-                                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                                if !text.is_empty() {
-                                                    let _ = app.emit("run-event", RunEvent::Chunk {
-                                                        run_id: run_id.into(),
-                                                        text: text.to_string(),
-                                                    });
+            return Err(format!("Gemini API HTTP {status}: {body}"));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let (mut turn_in, mut turn_out, mut turn_think, mut turn_cache) = (0i64, 0i64, 0i64, 0i64);
+        let mut model_parts: Vec<Value> = Vec::new();
+        let mut function_calls: Vec<(Option<String>, String, Value)> = Vec::new();
+
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    if let Some(s) = mcp_session.take() {
+                        s.close_all().await;
+                    }
+                    return Ok(RunMetrics {
+                        duration_sec: start.elapsed().as_secs_f64(),
+                        in_tok: total_in + turn_in,
+                        out_tok: total_out + turn_out,
+                        think_tok: total_think + turn_think,
+                        cache_tok: total_cache + turn_cache,
+                        conversation_id: String::new(),
+                        cancelled: true,
+                    });
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(bytes)) => {
+                            buffer.push_str(&String::from_utf8_lossy(&bytes));
+                            while let Some(pos) = buffer.find('\n') {
+                                let line = buffer[..pos].trim().to_string();
+                                buffer = buffer[pos + 1..].to_string();
+                                if let Some(data) = line.strip_prefix("data:") {
+                                    let data = data.trim();
+                                    if let Ok(json) = serde_json::from_str::<Value>(data) {
+                                        if let Some(parts) = json["candidates"][0]["content"]["parts"].as_array() {
+                                            for part in parts {
+                                                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                                    if !text.is_empty() {
+                                                        let _ = app.emit("run-event", RunEvent::Chunk {
+                                                            run_id: run_id.into(),
+                                                            text: text.to_string(),
+                                                        });
+                                                        model_parts.push(part.clone());
+                                                    }
+                                                } else if let Some(fc) = part.get("functionCall") {
+                                                    let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                    let args = fc.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                                                    let call_id = fc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                                    if !name.is_empty() {
+                                                        // Preserve exact part (including thoughtSignature if present)
+                                                        model_parts.push(part.clone());
+                                                        function_calls.push((call_id, name, args));
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    if let Some(u) = json.get("usageMetadata") {
-                                        if let Some(v) = u.get("promptTokenCount").and_then(|v| v.as_i64()) {
-                                            in_tok = v;
-                                        }
-                                        if let Some(v) = u.get("candidatesTokenCount").and_then(|v| v.as_i64()) {
-                                            out_tok = v;
-                                        }
-                                        if let Some(v) = u.get("thoughtsTokenCount").and_then(|v| v.as_i64()) {
-                                            think_tok = v;
-                                        }
-                                        if let Some(v) = u.get("cachedContentTokenCount").and_then(|v| v.as_i64()) {
-                                            cache_tok = v;
+                                        if let Some(u) = json.get("usageMetadata") {
+                                            if let Some(v) = u.get("promptTokenCount").and_then(|v| v.as_i64()) {
+                                                turn_in = v;
+                                            }
+                                            if let Some(v) = u.get("candidatesTokenCount").and_then(|v| v.as_i64()) {
+                                                turn_out = v;
+                                            }
+                                            if let Some(v) = u.get("thoughtsTokenCount").and_then(|v| v.as_i64()) {
+                                                turn_think = v;
+                                            }
+                                            if let Some(v) = u.get("cachedContentTokenCount").and_then(|v| v.as_i64()) {
+                                                turn_cache = v;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        Some(Err(e)) => {
+                            if let Some(s) = mcp_session.take() {
+                                s.close_all().await;
+                            }
+                            return Err(format!("Gemini SSE error: {e}"));
+                        }
+                        None => break,
                     }
-                    Some(Err(e)) => return Err(format!("Gemini SSE error: {e}")),
-                    None => break,
                 }
             }
         }
+
+        total_in += turn_in;
+        total_out += turn_out;
+        total_think += turn_think;
+        total_cache += turn_cache;
+
+        if function_calls.is_empty() || mcp_session.is_none() {
+            break;
+        }
+
+        contents.push(serde_json::json!({
+            "role": "model",
+            "parts": model_parts
+        }));
+
+        let mut response_parts: Vec<Value> = Vec::new();
+        if let Some(session) = mcp_session.as_mut() {
+            for (call_id, name, args) in function_calls {
+                let _ = app.emit(
+                    "run-event",
+                    RunEvent::Step {
+                        run_id: run_id.into(),
+                        label: "mcp".into(),
+                        detail: name.clone(),
+                        state: "ACTIVE".into(),
+                    },
+                );
+                let result_text = session.call_exposed_tool(&name, args).await;
+                let _ = app.emit(
+                    "run-event",
+                    RunEvent::Step {
+                        run_id: run_id.into(),
+                        label: "mcp".into(),
+                        detail: format!("{name} (done)"),
+                        state: "DONE".into(),
+                    },
+                );
+                let mut fr = serde_json::json!({
+                    "name": name,
+                    "response": { "result": result_text }
+                });
+                if let Some(id) = call_id {
+                    fr["id"] = Value::String(id);
+                }
+                response_parts.push(serde_json::json!({ "functionResponse": fr }));
+            }
+        }
+
+        contents.push(serde_json::json!({
+            "role": "user",
+            "parts": response_parts
+        }));
+    }
+
+    if let Some(s) = mcp_session.take() {
+        s.close_all().await;
     }
 
     Ok(RunMetrics {
         duration_sec: start.elapsed().as_secs_f64(),
-        in_tok,
-        out_tok,
-        think_tok,
-        cache_tok,
+        in_tok: total_in,
+        out_tok: total_out,
+        think_tok: total_think,
+        cache_tok: total_cache,
         conversation_id: String::new(),
         cancelled: false,
     })
@@ -875,6 +1158,122 @@ pub async fn list_local_models(base_url: &str) -> Result<Vec<String>, String> {
             }
         }
     }
+    Ok(models)
+}
+
+fn classify_gemini_api_tier(id: &str) -> &'static str {
+    let m = id.to_lowercase();
+    if m.starts_with("gemini-2.")
+        || m.starts_with("gemini-1.")
+        || m.starts_with("gemini-4-argon")
+    {
+        return "legacy";
+    }
+    if m.starts_with("gemini-helium")
+        || m.starts_with("gemini-4-hydrogen")
+        || m.starts_with("gemini-3.8-flash")
+        || m.starts_with("gemini-3.6-flash")
+        || m.starts_with("gemini-3.5-flash-lite")
+        || m.starts_with("gemini-3.1-flash-lite")
+        || m.starts_with("gemini-3-flash")
+        || m.starts_with("gemma-")
+    {
+        return "free";
+    }
+    "paid"
+}
+
+fn is_text_chat_gemini_model(id: &str) -> bool {
+    let m = id.to_lowercase();
+    let excluded = [
+        "tts",
+        "image",
+        "imagen",
+        "veo",
+        "lyria",
+        "live",
+        "audio",
+        "embed",
+        "aqa",
+        "robotics",
+        "deep-research",
+        "computer-use",
+        "nano-banana",
+        "omni",
+    ];
+    !excluded.iter().any(|kw| m.contains(kw))
+}
+
+pub async fn list_gemini_models(api_key: &str) -> Result<Vec<GeminiModelInfo>, String> {
+    if api_key.trim().is_empty() {
+        return Err("Add your Gemini API key in Settings first.".into());
+    }
+    let client = reqwest::Client::new();
+    let resp = client
+        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+        .header("x-goog-api-key", api_key.trim())
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Gemini API: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Gemini API HTTP {status}: {body}"));
+    }
+
+    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut models = Vec::new();
+    if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            let supports_gen = item
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .any(|m| m.as_str() == Some("generateContent"))
+                })
+                .unwrap_or(false);
+            if !supports_gen {
+                continue;
+            }
+            let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).to_string();
+            if !is_text_chat_gemini_model(&id) {
+                continue;
+            }
+            let display_name = item
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let input_token_limit = item
+                .get("inputTokenLimit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let tier = classify_gemini_api_tier(&id).to_string();
+            models.push(GeminiModelInfo {
+                id,
+                display_name,
+                tier,
+                input_token_limit,
+            });
+        }
+    }
+
+    // Sort: Free Tier first, then Paid, then Legacy; alphabetical within each group
+    models.sort_by(|a, b| {
+        let rank = |t: &str| match t {
+            "free" => 0,
+            "paid" => 1,
+            _ => 2,
+        };
+        rank(&a.tier).cmp(&rank(&b.tier)).then_with(|| a.id.cmp(&b.id))
+    });
+
     Ok(models)
 }
 

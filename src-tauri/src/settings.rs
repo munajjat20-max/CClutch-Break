@@ -24,7 +24,7 @@ impl Default for AppSettings {
             agy_binary: "agy".into(),
             claude_binary: "claude".into(),
             gemini_api_key: String::new(),
-            gemini_default_model: "gemini-2.5-flash".into(),
+            gemini_default_model: "gemini-helium".into(),
             last_project_dir: String::new(),
         }
     }

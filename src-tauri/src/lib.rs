@@ -1,14 +1,18 @@
 mod db;
 mod mcp_bridge;
+mod mcp_client;
 mod runners;
 mod settings;
 mod skills;
+mod vault;
 
 use db::{classify_pool, Db, PoolSummary, RunRecord};
 use mcp_bridge::GeneratedBridgeInfo;
-use runners::{HardwareStats, RunEvent};
+use mcp_client::{McpServerConfig, McpSession, McpTestResult};
+use runners::{GeminiModelInfo, HardwareStats, RunEvent};
 use settings::{AppSettings, McpBridgeConfig};
 use skills::Skill;
+use vault::VaultEntry;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -37,6 +41,70 @@ fn save_settings(state: State<'_, AppState>, new_settings: AppSettings) -> Resul
     runners::validate_model_slug(&new_settings.local_default_model)?;
     runners::validate_model_slug(&new_settings.gemini_default_model)?;
     settings::save_settings(&state.app_data_dir, &new_settings)
+}
+
+#[tauri::command]
+fn list_vault_entries(state: State<'_, AppState>) -> Vec<VaultEntry> {
+    vault::load_vault_entries(&state.app_data_dir)
+}
+
+#[tauri::command]
+fn create_vault_oauth_profile(
+    state: State<'_, AppState>,
+    id: String,
+    label: String,
+    url: String,
+    notes: String,
+) -> Result<VaultEntry, String> {
+    vault::create_oauth_profile(&state.app_data_dir, &id, &label, &url, &notes)
+}
+
+#[tauri::command]
+async fn open_vault_login_window(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    vault::open_oauth_login_window(&state.app_data_dir, &id).await
+}
+
+#[tauri::command]
+async fn save_vault_password_login(
+    state: State<'_, AppState>,
+    id: String,
+    label: String,
+    url: String,
+    username: String,
+    password: String,
+) -> Result<VaultEntry, String> {
+    vault::save_auth_vault_login(&state.app_data_dir, &id, &label, &url, &username, &password).await
+}
+
+#[tauri::command]
+async fn delete_vault_entry_cmd(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    vault::delete_vault_entry(&state.app_data_dir, &id).await
+}
+
+#[tauri::command]
+fn list_mcp_servers(state: State<'_, AppState>) -> Vec<McpServerConfig> {
+    mcp_client::load_mcp_servers(&state.app_data_dir)
+}
+
+#[tauri::command]
+fn save_mcp_servers(
+    state: State<'_, AppState>,
+    servers: Vec<McpServerConfig>,
+) -> Result<(), String> {
+    mcp_client::save_mcp_servers(&state.app_data_dir, &servers)
+}
+
+#[tauri::command]
+async fn test_mcp_server_cmd(
+    project_dir: String,
+    server: McpServerConfig,
+) -> McpTestResult {
+    let cwd = if project_dir.trim().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    } else {
+        PathBuf::from(project_dir)
+    };
+    mcp_client::test_mcp_server(&server, &cwd).await
 }
 
 #[tauri::command]
@@ -289,6 +357,12 @@ async fn get_agy_quota(state: State<'_, AppState>) -> Result<serde_json::Value, 
 }
 
 #[tauri::command]
+async fn fetch_gemini_models(state: State<'_, AppState>) -> Result<Vec<GeminiModelInfo>, String> {
+    let cfg = settings::load_settings(&state.app_data_dir);
+    runners::list_gemini_models(&cfg.gemini_api_key).await
+}
+
+#[tauri::command]
 async fn fetch_models(state: State<'_, AppState>, backend: String) -> Result<Vec<String>, String> {
     let cfg = settings::load_settings(&state.app_data_dir);
     match backend.as_str() {
@@ -364,8 +438,11 @@ async fn start_run(
     backend: String,
     model: String,
     effort: String,
+    agy_mode: String,
     prompt: String,
     active_skills: Vec<String>,
+    active_mcps: Vec<String>,
+    active_vault_profile: String,
 ) -> Result<String, String> {
     let cwd = if project_dir.trim().is_empty() {
         std::env::current_dir().map_err(|e| e.to_string())?
@@ -381,10 +458,31 @@ async fn start_run(
         .filter(|s| active_skills.contains(&s.name))
         .collect();
 
+    let vault_env = vault::build_vault_env(&state.app_data_dir, &active_vault_profile)?;
+    let vault_hint = if active_mcps.iter().any(|id| id == "agent-browser") || !active_vault_profile.trim().is_empty() {
+        vault::build_agent_vault_hint(&state.app_data_dir, &active_vault_profile)
+    } else {
+        String::new()
+    };
+    let all_mcps = mcp_client::load_mcp_servers(&state.app_data_dir);
+    let selected_mcps: Vec<McpServerConfig> = all_mcps
+        .into_iter()
+        .filter(|m| active_mcps.contains(&m.id))
+        .collect();
+
+    let mut claude_mcp_path: Option<PathBuf> = None;
     if backend == "claude" {
         for s in &selected {
             let _ = skills::sync_skill_to_claude(&cwd, s);
         }
+        if !selected_mcps.is_empty() {
+            claude_mcp_path = Some(mcp_client::write_claude_mcp_config(
+                &state.app_data_dir,
+                &selected_mcps,
+            )?);
+        }
+    } else if backend == "agy" && !selected_mcps.is_empty() {
+        mcp_client::sync_workspace_agy_mcp(&cwd, &selected_mcps)?;
     }
 
     let display_model = if model.trim().is_empty() {
@@ -416,34 +514,78 @@ async fn start_run(
     tokio::spawn(async move {
         let res = match backend.as_str() {
             "local" => {
-                let sys = skills::build_local_system_prompt(&selected);
-                runners::run_lm_studio_stream(
-                    &app,
-                    &id_clone,
-                    &cfg.local_api_url,
-                    &display_model,
-                    &sys,
-                    &prompt,
-                    cancel_rx,
-                )
-                .await
+                let mut sys = skills::build_local_system_prompt(&selected);
+                if !vault_hint.is_empty() { sys.push_str(&vault_hint); }
+                let mcp_sess = if selected_mcps.is_empty() {
+                    Ok(None)
+                } else {
+                    let _ = app.emit(
+                        "run-event",
+                        RunEvent::Step {
+                            run_id: id_clone.clone(),
+                            label: "mcp".into(),
+                            detail: format!("Connecting {} MCP server(s)...", selected_mcps.len()),
+                            state: "ACTIVE".into(),
+                        },
+                    );
+                    McpSession::start(&selected_mcps, &cwd, &vault_env).await.map(Some)
+                };
+                match mcp_sess {
+                    Ok(sess) => {
+                        runners::run_lm_studio_stream(
+                            &app,
+                            &id_clone,
+                            &cfg.local_api_url,
+                            &display_model,
+                            &sys,
+                            &prompt,
+                            sess,
+                            cancel_rx,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "gemini-api" => {
-                let sys = if selected.is_empty() {
+                let mut sys = if selected.is_empty() {
                     String::new()
                 } else {
                     skills::build_local_system_prompt(&selected)
                 };
-                runners::run_gemini_api_stream(
-                    &app,
-                    &id_clone,
-                    &cfg.gemini_api_key,
-                    &display_model,
-                    &sys,
-                    &prompt,
-                    cancel_rx,
-                )
-                .await
+                if !vault_hint.is_empty() {
+                    sys.push_str(&vault_hint);
+                }
+                let mcp_sess = if selected_mcps.is_empty() {
+                    Ok(None)
+                } else {
+                    let _ = app.emit(
+                        "run-event",
+                        RunEvent::Step {
+                            run_id: id_clone.clone(),
+                            label: "mcp".into(),
+                            detail: format!("Connecting {} MCP server(s)...", selected_mcps.len()),
+                            state: "ACTIVE".into(),
+                        },
+                    );
+                    McpSession::start(&selected_mcps, &cwd, &vault_env).await.map(Some)
+                };
+                match mcp_sess {
+                    Ok(sess) => {
+                        runners::run_gemini_api_stream(
+                            &app,
+                            &id_clone,
+                            &cfg.gemini_api_key,
+                            &display_model,
+                            &sys,
+                            &prompt,
+                            sess,
+                            cancel_rx,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             _ => {
                 let binary = if backend == "claude" {
@@ -456,11 +598,14 @@ async fn start_run(
                     .map(|s| format!("/{}", s.name))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let final_prompt = if skill_prefix.is_empty() {
+                let mut final_prompt = if skill_prefix.is_empty() {
                     prompt
                 } else {
                     format!("{skill_prefix}\n{prompt}")
                 };
+                if !vault_hint.is_empty() {
+                    final_prompt.push_str(&vault_hint);
+                }
                 runners::run_cli_stream(
                     &app,
                     &id_clone,
@@ -468,6 +613,9 @@ async fn start_run(
                     binary,
                     &display_model,
                     &effort,
+                    &agy_mode,
+                    claude_mcp_path.as_deref(),
+                    &vault_env,
                     &final_prompt,
                     &cwd,
                     cancel_rx,
@@ -567,6 +715,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            list_vault_entries,
+            create_vault_oauth_profile,
+            open_vault_login_window,
+            save_vault_password_login,
+            delete_vault_entry_cmd,
+            list_mcp_servers,
+            save_mcp_servers,
+            test_mcp_server_cmd,
             get_mcp_config,
             save_and_generate_mcp,
             get_mcp_status,
@@ -581,6 +737,7 @@ pub fn run() {
             clear_run_history,
             get_agy_quota,
             fetch_models,
+            fetch_gemini_models,
             get_hardware_stats,
             build_context_packet,
             start_run,
