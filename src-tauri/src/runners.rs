@@ -123,17 +123,43 @@ pub fn validate_agy_mode(raw: &str) -> Result<String, String> {
 
 pub fn validate_local_api_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '@' | '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';')
+        })
+    {
         return Err("Local API URL is invalid.".into());
     }
-    let allowed = trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
+    let has_host_boundary = |prefix: &str| -> bool {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            rest.is_empty() || rest.starts_with(':') || rest.starts_with('/')
+        } else {
+            false
+        }
+    };
+    let allowed = has_host_boundary("http://127.0.0.1")
+        || has_host_boundary("http://localhost")
+        || has_host_boundary("http://[::1]")
         || trimmed.starts_with("https://");
     if !allowed {
         return Err("Local API URL must use http://127.0.0.1, http://localhost, http://[::1], or https://.".into());
     }
     Ok(trimmed.to_string())
+}
+
+/// Rejects arguments containing Windows `cmd.exe` metacharacters before using a `cmd /C` shim fallback.
+pub fn validate_args_for_cmd_shim(label: &str, args: &[String]) -> Result<(), String> {
+    let forbidden = ['&', '|', '<', '>', '^', '%', '!', '\r', '\n', '\0'];
+    for arg in args {
+        if arg.chars().any(|c| forbidden.contains(&c)) {
+            return Err(format!(
+                "{label} contains characters that are unsafe for Windows cmd.exe shim execution."
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn make_command(program: &str, args: &[String], cwd: &Path, use_cmd_shim: bool) -> Command {
@@ -174,6 +200,7 @@ pub fn spawn_cli(program: &str, args: &[String], cwd: &Path) -> Result<Child, St
         Err(first_err) => {
             #[cfg(windows)]
             {
+                validate_args_for_cmd_shim(program, args)?;
                 make_command(program, args, cwd, true)
                     .spawn()
                     .map_err(|e| format!("Failed to spawn '{program}': {first_err} (cmd fallback: {e})"))
@@ -204,6 +231,7 @@ pub fn spawn_cli_with_env(
         Err(first_err) => {
             #[cfg(windows)]
             {
+                validate_args_for_cmd_shim(program, args)?;
                 attempt(true).map_err(|e| {
                     format!("Failed to spawn '{program}': {first_err} (cmd fallback: {e})")
                 })

@@ -1,4 +1,5 @@
 mod db;
+mod ecc;
 mod mcp_bridge;
 mod mcp_client;
 mod runners;
@@ -7,6 +8,7 @@ mod skills;
 mod vault;
 
 use db::{classify_pool, Db, PoolSummary, RunRecord};
+use ecc::{EccSkill, EccStatus};
 use mcp_bridge::GeneratedBridgeInfo;
 use mcp_client::{McpServerConfig, McpSession, McpTestResult};
 use runners::{GeminiModelInfo, HardwareStats, RunEvent};
@@ -255,7 +257,17 @@ fn open_external_url(url: String) -> Result<(), String> {
             || c.is_control()
             || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '(' | ')')
     });
-    if has_forbidden || !allowed_origins.iter().any(|o| trimmed.starts_with(o)) {
+    let is_allowed = allowed_origins.iter().any(|o| {
+        if let Some(rest) = trimmed.strip_prefix(o) {
+            rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+        } else {
+            false
+        }
+    });
+    if has_forbidden || !is_allowed {
         return Err("URL is not on the allowed HTTPS origin list.".into());
     }
     #[cfg(windows)]
@@ -269,14 +281,14 @@ fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(&url)
+            .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
-            .arg(&url)
+            .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -330,6 +342,41 @@ fn create_new_skill(
         return Err("Select a project folder first.".into());
     }
     skills::create_skill(&PathBuf::from(project_dir), &name, &description, &body)
+}
+
+#[tauri::command]
+fn get_ecc_status(state: State<'_, AppState>) -> EccStatus {
+    ecc::get_ecc_status(&state.app_data_dir)
+}
+
+#[tauri::command]
+async fn check_ecc_updates(state: State<'_, AppState>) -> Result<EccStatus, String> {
+    ecc::check_ecc_updates(&state.app_data_dir).await
+}
+
+#[tauri::command]
+async fn sync_ecc_repo(state: State<'_, AppState>) -> Result<EccStatus, String> {
+    ecc::install_or_update_ecc(&state.app_data_dir).await
+}
+
+#[tauri::command]
+fn list_ecc_skills(state: State<'_, AppState>, project_dir: String) -> Vec<EccSkill> {
+    ecc::list_ecc_skills(&state.app_data_dir, &PathBuf::from(project_dir.trim()))
+}
+
+#[tauri::command]
+fn install_ecc_skill(
+    state: State<'_, AppState>,
+    project_dir: String,
+    name: String,
+    sync_claude: bool,
+) -> Result<(), String> {
+    ecc::install_ecc_skill_to_project(
+        &state.app_data_dir,
+        &PathBuf::from(project_dir.trim()),
+        &name,
+        sync_claude,
+    )
 }
 
 #[tauri::command]
@@ -733,6 +780,11 @@ pub fn run() {
             open_bridge_folder,
             list_skills,
             create_new_skill,
+            get_ecc_status,
+            check_ecc_updates,
+            sync_ecc_repo,
+            list_ecc_skills,
+            install_ecc_skill,
             get_usage_summary,
             get_recent_runs,
             clear_run_history,

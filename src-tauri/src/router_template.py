@@ -56,6 +56,10 @@ BLOCKED_GIT_FLAGS = {
     "--work-tree",
     "--upload-pack",
     "--receive-pack",
+    "--output",
+    "-o",
+    "--ext-diff",
+    "--textconv",
 }
 BLOCKED_RG_FLAGS = {"--pre", "--pre-glob"}
 

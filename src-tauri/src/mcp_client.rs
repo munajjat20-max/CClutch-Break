@@ -1,4 +1,4 @@
-use crate::runners::{make_command, validate_binary_path};
+use crate::runners::{make_command, validate_args_for_cmd_shim, validate_binary_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -272,6 +272,7 @@ impl StdioMcpConnection {
             Err(first_err) => {
                 #[cfg(windows)]
                 {
+                    validate_args_for_cmd_shim(&cfg.id, &cfg.args)?;
                     spawn_attempt(true).map_err(|e| {
                         format!(
                             "Failed to start MCP server '{}' ({}): {} (cmd fallback: {})",

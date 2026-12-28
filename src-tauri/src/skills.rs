@@ -41,7 +41,7 @@ fn unquote_yaml_value(val: &str) -> String {
 }
 
 /// Minimal safe YAML frontmatter parser (avoids unmaintained unsafe-libyaml / serde_yaml).
-fn parse_frontmatter(yaml: &str) -> Option<(String, String, Option<String>)> {
+pub(crate) fn parse_frontmatter(yaml: &str) -> Option<(String, String, Option<String>)> {
     let mut name = String::new();
     let mut description = String::new();
     let mut license: Option<String> = None;
@@ -137,7 +137,16 @@ pub fn sync_skill_to_claude(project_dir: &Path, skill: &Skill) -> std::io::Resul
         ));
     }
 
-    fs::copy(skill.dir.join("SKILL.md"), canonical_dest.join("SKILL.md"))?;
+    let source_root = fs::canonicalize(project_dir.join(".agents").join("skills"))?;
+    let source_file = fs::canonicalize(skill.dir.join("SKILL.md"))?;
+    if !source_file.starts_with(&source_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Skill source file escaped .agents/skills",
+        ));
+    }
+
+    fs::copy(source_file, canonical_dest.join("SKILL.md"))?;
     Ok(())
 }
 

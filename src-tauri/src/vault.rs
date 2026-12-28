@@ -1,4 +1,4 @@
-use crate::runners::make_command;
+use crate::runners::{make_command, validate_args_for_cmd_shim};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -38,7 +38,10 @@ pub fn validate_https_url(url: &str) -> Result<String, String> {
         || trimmed.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';')
+                || matches!(
+                    c,
+                    '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '$' | '(' | ')'
+                )
         })
     {
         return Err("URL must be a valid https:// URL without spaces or shell characters.".into());
@@ -167,6 +170,7 @@ pub async fn open_oauth_login_window(app_data_dir: &Path, id: &str) -> Result<St
         Err(first_err) => {
             #[cfg(windows)]
             {
+                validate_args_for_cmd_shim("agent-browser", &args)?;
                 spawn_with(true).map_err(|e| {
                     format!(
                         "Could not launch agent-browser (install with `npm install -g agent-browser && agent-browser install`): {first_err} / {e}"
@@ -240,6 +244,7 @@ pub async fn save_auth_vault_login(
         Err(first_err) => {
             #[cfg(windows)]
             {
+                validate_args_for_cmd_shim("agent-browser", &args)?;
                 spawn_with(true).map_err(|e| {
                     format!(
                         "Could not run agent-browser auth save (install agent-browser first): {first_err} / {e}"

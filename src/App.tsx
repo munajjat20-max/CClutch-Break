@@ -25,6 +25,8 @@ import type {
   AgyQuotaGroup,
   AppSettings,
   Backend,
+  EccSkill,
+  EccStatus,
   GeminiModelInfo,
   GeneratedBridgeInfo,
   HardwareStats,
@@ -223,6 +225,13 @@ export default function App() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [activeSkills, setActiveSkills] = useState<string[]>([]);
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
+  const [eccStatus, setEccStatus] = useState<EccStatus | null>(null);
+  const [eccSkills, setEccSkills] = useState<EccSkill[]>([]);
+  const [eccSearch, setEccSearch] = useState("");
+  const [eccChecking, setEccChecking] = useState(false);
+  const [eccSyncing, setEccSyncing] = useState(false);
+  const [eccSyncClaude, setEccSyncClaude] = useState(true);
+  const [selectedEccSkill, setSelectedEccSkill] = useState<EccSkill | null>(null);
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
   const [newSkillBody, setNewSkillBody] = useState(
@@ -337,6 +346,22 @@ export default function App() {
     }
   };
 
+  const refreshEcc = async (dir: string) => {
+    try {
+      const [status, list] = await Promise.all([
+        invoke<EccStatus>("get_ecc_status"),
+        invoke<EccSkill[]>("list_ecc_skills", { projectDir: dir }),
+      ]);
+      setEccStatus(status);
+      setEccSkills(list);
+      setSelectedEccSkill((prev) =>
+        prev ? list.find((s) => s.name === prev.name) || null : null
+      );
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
   const loadGeminiModels = async (silent = false) => {
     setLoadingModels(true);
     try {
@@ -370,6 +395,9 @@ export default function App() {
       if (safeCfg.last_project_dir) {
         setProjectDir(safeCfg.last_project_dir);
         refreshSkills(safeCfg.last_project_dir);
+        refreshEcc(safeCfg.last_project_dir);
+      } else {
+        refreshEcc("");
       }
       // If user already has a Gemini API key saved, fetch available models once (0 tokens)
       if (safeCfg.gemini_api_key.trim().length > 0) {
@@ -503,6 +531,7 @@ export default function App() {
     if (typeof selected === "string") {
       setProjectDir(selected);
       refreshSkills(selected);
+      refreshEcc(selected);
       const updated = { ...settings, last_project_dir: selected };
       setSettings(updated);
       await invoke("save_settings", { newSettings: updated });
@@ -799,6 +828,55 @@ export default function App() {
     }
   };
 
+  const handleCheckEccUpdates = async () => {
+    setEccChecking(true);
+    try {
+      const st = await invoke<EccStatus>("check_ecc_updates");
+      setEccStatus(st);
+      if (st.update_available) {
+        notify(`ECC update available: ${st.latest_version || st.latest_commit}`);
+      } else if (st.installed) {
+        notify(`ECC is up to date (${st.installed_version || st.installed_commit}).`);
+      } else {
+        notify(`Latest ECC release: ${st.latest_version || st.latest_commit}`);
+      }
+    } catch (e) {
+      notify(`ECC check failed: ${String(e)}`);
+    } finally {
+      setEccChecking(false);
+    }
+  };
+
+  const handleSyncEcc = async () => {
+    setEccSyncing(true);
+    try {
+      const st = await invoke<EccStatus>("sync_ecc_repo");
+      setEccStatus(st);
+      await refreshEcc(projectDir);
+      notify(
+        `ECC synced (${st.installed_version || st.installed_commit || "latest"} · ${st.skill_count} skills).`
+      );
+    } catch (e) {
+      notify(`ECC sync failed: ${String(e)}`);
+    } finally {
+      setEccSyncing(false);
+    }
+  };
+
+  const handleInstallEccSkill = async (skillName: string) => {
+    try {
+      await invoke("install_ecc_skill", {
+        projectDir,
+        name: skillName,
+        syncClaude: eccSyncClaude,
+      });
+      await Promise.all([refreshSkills(projectDir), refreshEcc(projectDir)]);
+      notify(`Installed ECC skill /${skillName} into project.`);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
+
   const handleSaveSettings = async () => {
     try {
       await invoke("save_settings", { newSettings: settings });
@@ -876,6 +954,7 @@ export default function App() {
             onChange={(e) => {
               setProjectDir(e.target.value);
               refreshSkills(e.target.value);
+              refreshEcc(e.target.value);
             }}
             placeholder="Project folder (scans .agents/skills/)"
           />
@@ -1599,6 +1678,172 @@ export default function App() {
                   </pre>
                 </div>
               )}
+
+              <div className="card">
+                <div className="section-title" style={{ marginBottom: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span>ECC Library (affaan-m/ECC)</span>
+                    {eccStatus?.update_available && (
+                      <span className="status-pill status-running">Update available</span>
+                    )}
+                    {eccStatus?.installed && !eccStatus?.update_available && (
+                      <span className="status-pill status-done">Installed</span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      className="btn btn-sm"
+                      disabled={eccChecking}
+                      onClick={handleCheckEccUpdates}
+                    >
+                      <RefreshCw size={11} /> {eccChecking ? "Checking..." : "Check Updates"}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-primary"
+                      disabled={eccSyncing}
+                      onClick={handleSyncEcc}
+                    >
+                      {eccSyncing
+                        ? "Syncing..."
+                        : eccStatus?.installed
+                        ? "Update ECC"
+                        : "Install ECC"}
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() =>
+                        invoke("open_external_url", {
+                          url: "https://github.com/affaan-m/ECC/releases",
+                        })
+                      }
+                      title="View ECC releases on GitHub"
+                    >
+                      <ExternalLink size={11} /> Releases
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 11.5, color: "var(--muted)", marginBottom: 10 }}>
+                  Stored privately in CClutch Break app data (never committed to your game repos).{" "}
+                  {eccStatus?.installed ? (
+                    <>
+                      Installed:{" "}
+                      <code>{eccStatus.installed_version || eccStatus.installed_commit || "local"}</code>{" "}
+                      ({eccStatus.skill_count} skills)
+                      {eccStatus.latest_version && (
+                        <>
+                          {" "}
+                          · Latest: <code>{eccStatus.latest_version}</code>
+                        </>
+                      )}
+                      {eccStatus.last_checked_at ? ` · Checked ${eccStatus.last_checked_at}` : ""}
+                    </>
+                  ) : (
+                    <>Click <strong>Install ECC</strong> to download skills once (requires Git).</>
+                  )}
+                </div>
+
+                {eccStatus?.installed && (
+                  <>
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 10,
+                        alignItems: "center",
+                        marginBottom: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <input
+                        className="input"
+                        style={{ flex: 1, minWidth: 200 }}
+                        value={eccSearch}
+                        onChange={(e) => setEccSearch(e.target.value)}
+                        placeholder="Filter ECC skills by name or description..."
+                      />
+                      <label className="toggle-label" style={{ fontSize: 11.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={eccSyncClaude}
+                          onChange={(e) => setEccSyncClaude(e.target.checked)}
+                        />
+                        <span>Also mirror to .claude/skills/</span>
+                      </label>
+                    </div>
+
+                    {eccSkills.length === 0 ? (
+                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                        No SKILL.md files found under ECC's <code>skills/</code> folder yet.
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 340, overflowY: "auto" }}>
+                        {eccSkills
+                          .filter((s) => {
+                            const q = eccSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              s.name.toLowerCase().includes(q) ||
+                              s.description.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((s) => (
+                            <div
+                              key={s.name}
+                              className="usage-card"
+                              style={{
+                                cursor: "pointer",
+                                borderColor:
+                                  selectedEccSkill?.name === s.name
+                                    ? "var(--accent)"
+                                    : "var(--border)",
+                              }}
+                              onClick={() => setSelectedEccSkill(s)}
+                            >
+                              <div className="usage-card-head">
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <strong>/{s.name}</strong>
+                                  {s.installed_in_project && (
+                                    <span className="status-pill status-done">In project</span>
+                                  )}
+                                </div>
+                                <button
+                                  className="btn btn-sm btn-primary"
+                                  disabled={!projectDir}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleInstallEccSkill(s.name);
+                                  }}
+                                  title={
+                                    projectDir
+                                      ? `Copy /${s.name} into .agents/skills/`
+                                      : "Select a project folder first"
+                                  }
+                                >
+                                  {s.installed_in_project ? "Re-sync" : "Install"}
+                                </button>
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                {s.description}
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {selectedEccSkill && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="section-title" style={{ marginBottom: 6 }}>
+                      <span>ECC Preview: /{selectedEccSkill.name}</span>
+                      <span style={{ fontSize: 11 }}>{selectedEccSkill.rel_path}</span>
+                    </div>
+                    <pre className="log-box" style={{ maxHeight: 220 }}>
+                      {selectedEccSkill.body}
+                    </pre>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

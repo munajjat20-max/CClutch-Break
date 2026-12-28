@@ -10,6 +10,30 @@ export interface Skill {
   synced_to_claude: boolean;
 }
 
+export interface EccStatus {
+  installed: boolean;
+  installed_version: string;
+  installed_commit: string;
+  latest_version: string;
+  latest_commit: string;
+  latest_url: string;
+  update_available: boolean;
+  last_checked_at: string;
+  last_updated_at: string;
+  repo_dir: string;
+  skill_count: number;
+}
+
+export interface EccSkill {
+  name: string;
+  description: string;
+  license?: string;
+  body: string;
+  rel_path: string;
+  installed_in_project: boolean;
+  synced_to_claude: boolean;
+}
+
 export interface PoolSummary {
   pool: string;
   backend: string;
