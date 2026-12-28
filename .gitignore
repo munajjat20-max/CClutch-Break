@@ -1,0 +1,25 @@
+# Dependencies & frontend build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Local SQLite telemetry & config
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+
+# Personal / local agent skills (use skills.example/ for committed templates)
+.claude/
+.agents/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
