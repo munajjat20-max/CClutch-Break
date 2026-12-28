@@ -41,7 +41,7 @@ import type {
   VaultEntry,
 } from "./types";
 
-const APP_VERSION = "0.5.0";
+const APP_VERSION = "0.5.1";
 
 const DEFAULT_MODELS: Record<Backend, string[]> = {
   agy: [

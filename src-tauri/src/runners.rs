@@ -56,7 +56,6 @@ pub struct RunMetrics {
     pub cancelled: bool,
 }
 
-#[derive(Debug, Serialize)]
 #[derive(Debug, Clone, Serialize)]
 pub struct GeminiModelInfo {
     pub id: String,

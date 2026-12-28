@@ -373,8 +373,8 @@ async fn fetch_models(state: State<'_, AppState>, backend: String) -> Result<Vec
 }
 
 #[tauri::command]
-async fn get_hardware_stats() -> HardwareStats {
-    runners::read_hardware_stats().await
+async fn get_hardware_stats() -> Result<HardwareStats, String> {
+    Ok(runners::read_hardware_stats().await)
 }
 
 #[tauri::command]
