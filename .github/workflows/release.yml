@@ -35,13 +35,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
-      - uses: tauri-apps/tauri-action@v1
+      - name: Build and publish release
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
           releaseName: 'CClutch Break v__VERSION__'
-          releaseBody: 'Download the Windows installer below.'
-          releaseDraft: true
+          releaseBody: 'Download the Windows installer below. Note: unsigned builds may trigger a Windows SmartScreen prompt (click More info -> Run anyway).'
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

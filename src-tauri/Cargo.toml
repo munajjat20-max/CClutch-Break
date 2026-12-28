@@ -1,7 +1,7 @@
 [package]
 name = "cclutch-break"
-version = "0.1.0"
-description = "Code Clutch Break — Multi-agent desktop cockpit with unified skills and live usage telemetry"
+version = "0.2.0"
+description = "Code Clutch Break — Multi-agent desktop cockpit with unified skills, split quota telemetry, and local MCP bridge wizard"
 authors = ["Zenithal"]
 license = "MIT"
 edition = "2021"

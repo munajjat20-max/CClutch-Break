@@ -7,14 +7,16 @@ dist-ssr/
 # Rust / Tauri build artifacts
 src-tauri/target/
 
-# Local SQLite telemetry & config
+# Local runtime data, telemetry & secrets
 *.db
 *.db-shm
 *.db-wal
 .env
 .env.*
+settings.json
+mcp-bridge/
 
-# Personal / local agent skills (use skills.example/ for committed templates)
+# Personal / local agent skills (keep committed templates in skills.example/)
 .claude/
 .agents/
 
