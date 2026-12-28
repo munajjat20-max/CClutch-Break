@@ -137,8 +137,53 @@ pub fn create_oauth_profile(
     Ok(entry)
 }
 
-/// Launches a headed `agent-browser` window bound to the isolated profile so the user can
-/// sign into Google / ElevenLabs / 2FA / Passkeys manually once without any LLM seeing credentials.
+fn find_system_chromium_browser() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut candidates = vec![
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ));
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ];
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = [
+            PathBuf::from("/usr/bin/google-chrome"),
+            PathBuf::from("/usr/bin/google-chrome-stable"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/usr/bin/chromium-browser"),
+        ];
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+}
+
+/// Launches real installed Chrome/Edge (without automation flags so Google Sign-In works!)
+/// bound to the isolated profile directory. Falls back to `agent-browser --headed` only if
+/// no system Chromium browser is installed.
 pub async fn open_oauth_login_window(app_data_dir: &Path, id: &str) -> Result<String, String> {
     let entries = load_vault_entries(app_data_dir);
     let entry = entries
@@ -148,8 +193,28 @@ pub async fn open_oauth_login_window(app_data_dir: &Path, id: &str) -> Result<St
 
     let dir = profile_dir(app_data_dir, &entry.id)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let key = get_or_create_encryption_key(app_data_dir)?;
+    let _ = get_or_create_encryption_key(app_data_dir)?;
 
+    if let Some(browser_exe) = find_system_chromium_browser() {
+        let mut cmd = std::process::Command::new(&browser_exe);
+        cmd.arg(format!("--user-data-dir={}", dir.to_string_lossy()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg(&entry.url);
+        cmd.spawn()
+            .map_err(|e| format!("Could not launch {}: {e}", browser_exe.to_string_lossy()))?;
+
+        let browser_name = browser_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("browser");
+        return Ok(format!(
+            "Opened '{}' in real {} (no automation flags). Sign in with Google/2FA, then close that window so the AI can reuse your saved session.",
+            entry.label, browser_name
+        ));
+    }
+
+    let key = get_or_create_encryption_key(app_data_dir)?;
     let args = vec![
         "--headed".to_string(),
         "--profile".to_string(),
