@@ -1,10 +1,11 @@
-"""CClutch Break — Private Local FastMCP 4 Router Bridge.
+"""CClutch Break — Private Local FastMCP 4 Router Bridge (Hardened v0.2.1).
 
 Generated locally inside your app data directory. Never commit this folder or .env to Git.
 """
 
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -18,6 +19,7 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.github import GitHubProvider
+from fastmcp.server.dependencies import get_access_token
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -30,26 +32,32 @@ PORT = int(os.environ.get("PORT", "8787"))
 TELEMETRY_DB = Path(os.environ["TELEMETRY_DB"])
 AGY_BINARY = os.environ.get("AGY_BINARY", "agy")
 
+ALLOWED_GITHUB_USERS = {
+    u.strip().lower()
+    for u in os.environ.get("ALLOWED_GITHUB_USERS", "").split(",")
+    if u.strip()
+}
+
 AGY_MODELS = {
     "fast": os.environ.get("AGY_FAST_MODEL", "gemini-4-hydrogen-medium"),
     "deep": os.environ.get("AGY_DEEP_MODEL", "gemini-4-neon-high"),
 }
 
-# Read-only allowlisted executable names (executed with shell=False to block command injection)
-ALLOWED_CMDS = {
-    "git",
-    "dotnet",
-    "python",
-    "py",
-    "pytest",
-    "npm",
-    "cargo",
-    "rg",
-    "dir",
-    "ls",
-    "cat",
-    "type",
+SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+VALID_EFFORTS = {"auto", "low", "medium", "high", "xhigh", "max"}
+
+# Strict read-only inspection subcommands only (no arbitrary code-executing runtimes)
+READONLY_GIT_SUBCMDS = {"status", "diff", "log", "show", "branch", "rev-parse"}
+BLOCKED_GIT_FLAGS = {
+    "-c",
+    "--config-env",
+    "--exec-path",
+    "--git-dir",
+    "--work-tree",
+    "--upload-pack",
+    "--receive-pack",
 }
+BLOCKED_RG_FLAGS = {"--pre", "--pre-glob"}
 
 LOCAL_SYSTEM = (
     "You are a fast local coding worker inside CClutch Break. "
@@ -67,6 +75,20 @@ auth = GitHubProvider(
 
 mcp = FastMCP("CClutch-Break-Router", auth=auth)
 JOBS: dict[str, dict] = {}
+
+
+def _require_allowed_user() -> str:
+    """Fail-closed authorization check against ALLOWED_GITHUB_USERS."""
+    if not ALLOWED_GITHUB_USERS:
+        raise PermissionError(
+            "ALLOWED_GITHUB_USERS is empty. Configure at least one GitHub username in CClutch Break."
+        )
+    token = get_access_token()
+    claims = getattr(token, "claims", None) or {}
+    login = str(claims.get("login") or "").strip().lower()
+    if not login or login not in ALLOWED_GITHUB_USERS:
+        raise PermissionError(f"GitHub user '{login or 'unknown'}' is not authorized.")
+    return login
 
 
 def _classify_pool(backend: str, model: str) -> str:
@@ -136,11 +158,44 @@ def _estimate_tokens(text: str) -> int:
     return len(text) // 4
 
 
+def _validate_readonly_command(tokens: list[str]) -> str | None:
+    exe = Path(tokens[0]).name.lower().removesuffix(".exe")
+    args = tokens[1:]
+
+    if exe == "git":
+        if not args:
+            return "git requires a read-only subcommand."
+        for a in args:
+            flag = a.split("=", 1)[0]
+            if flag in BLOCKED_GIT_FLAGS:
+                return f"Blocked git flag '{flag}'."
+        if args[0] not in READONLY_GIT_SUBCMDS:
+            return f"Blocked git subcommand '{args[0]}'. Allowed: {sorted(READONLY_GIT_SUBCMDS)}"
+        return None
+
+    if exe == "rg":
+        for a in args:
+            flag = a.split("=", 1)[0]
+            if flag in BLOCKED_RG_FLAGS:
+                return f"Blocked rg flag '{flag}'."
+        return None
+
+    if exe in {"ls", "dir"}:
+        return None
+
+    return (
+        f"Blocked executable '{exe}'. Only read-only inspection commands "
+        "(git status/diff/log/show/branch/rev-parse, rg, ls, dir) are allowed."
+    )
+
+
 def _run_job(job_id: str, backend: str, model: str, effort: str, instructions: str, cwd: Path) -> None:
     started = time.monotonic()
     try:
         if backend == "local":
             selected_model = LOCAL_MODEL if model in ("", "local-model", "default") else model
+            if not SAFE_SLUG_RE.match(selected_model):
+                raise ValueError("Invalid local model slug.")
             _db_insert(job_id, str(cwd), "local", selected_model)
             toks = _estimate_tokens(instructions)
             if toks > LOCAL_MAX_TOKENS:
@@ -177,6 +232,10 @@ def _run_job(job_id: str, backend: str, model: str, effort: str, instructions: s
 
         elif backend == "agy":
             slug = AGY_MODELS.get(model, model)
+            if not SAFE_SLUG_RE.match(slug) or ".." in slug:
+                raise ValueError("Invalid Antigravity model slug.")
+            if effort not in VALID_EFFORTS:
+                raise ValueError(f"Invalid effort '{effort}'.")
             _db_insert(job_id, str(cwd), "agy", slug)
             cmd = [
                 AGY_BINARY,
@@ -187,7 +246,7 @@ def _run_job(job_id: str, backend: str, model: str, effort: str, instructions: s
                 "--model",
                 slug,
             ]
-            if effort and effort != "auto":
+            if effort != "auto":
                 cmd.extend(["--effort", effort])
             stdin_line = json.dumps({"event": "user", "message": {"content": instructions}}) + "\n"
             res = subprocess.run(
@@ -242,6 +301,11 @@ def start_task(
     effort: str = "auto",
 ) -> str:
     """Spawn a non-blocking background job on local LLM or Antigravity CLI (agy)."""
+    _require_allowed_user()
+    if backend not in {"local", "agy"}:
+        raise ValueError("backend must be 'local' or 'agy'.")
+    if effort not in VALID_EFFORTS:
+        raise ValueError(f"effort must be one of {sorted(VALID_EFFORTS)}.")
     cwd = _safe_dir(project)
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "running", "backend": backend, "model": model, "effort": effort}
@@ -256,18 +320,20 @@ def start_task(
 @mcp.tool()
 def check_task(job_id: str) -> dict:
     """Poll status, output tail, token usage, and git diff --stat for a dispatched job."""
+    _require_allowed_user()
     return JOBS.get(job_id, {"status": "not_found"})
 
 
 @mcp.tool()
 def run_command(project: str, command: str) -> dict:
-    """Run an allowlisted read-only/verification command safely (shell=False)."""
+    """Run a strict read-only inspection command safely (shell=False)."""
+    _require_allowed_user()
     tokens = shlex.split(command, posix=(os.name != "nt"))
     if not tokens:
         return {"error": "Empty command."}
-    exe = Path(tokens[0]).name.lower().removesuffix(".exe")
-    if exe not in ALLOWED_CMDS:
-        return {"error": f"Blocked executable '{exe}'. Allowed: {sorted(ALLOWED_CMDS)}"}
+    err = _validate_readonly_command(tokens)
+    if err:
+        return {"error": err}
     cwd = _safe_dir(project)
     res = subprocess.run(tokens, cwd=cwd, shell=False, capture_output=True, text=True, timeout=60)
     return {
@@ -278,4 +344,6 @@ def run_command(project: str, command: str) -> dict:
 
 
 if __name__ == "__main__":
+    if not ALLOWED_GITHUB_USERS:
+        raise SystemExit("Refusing to start: ALLOWED_GITHUB_USERS must be set in .env")
     mcp.run(transport="http", host="127.0.0.1", port=PORT, path="/mcp")

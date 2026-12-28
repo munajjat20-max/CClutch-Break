@@ -55,6 +55,7 @@ export interface McpBridgeConfig {
   base_url: string;
   github_client_id: string;
   github_client_secret: string;
+  allowed_github_users: string;
   port: number;
   agy_fast_model: string;
   agy_deep_model: string;

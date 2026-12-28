@@ -1,6 +1,14 @@
-# CClutch Break `v0.2.0`
+# CClutch Break `v0.2.1`
 
 **Code Clutch Break** — A lightweight, local-first Rust (Tauri v2) desktop cockpit for shifting between **Antigravity CLI (`agy`)**, **Claude Code (`claude`)**, **Gemini API**, and **local OpenAI-compatible LLMs** (LM Studio, Ollama, `llama-server`), with unified `SKILL.md` management, split quota-pool telemetry, and a private in-app **FastMCP 4 Bridge Wizard**.
+
+## Security Hardening in v0.2.1
+
+- **MCP OAuth User Allowlist:** Generated FastMCP 4 bridges now fail closed unless `ALLOWED_GITHUB_USERS` is configured and verified against the authenticated GitHub token's `login` claim.
+- **Read-Only MCP `run_command`:** Restricted to read-only inspection commands (`git status/diff/log/show/branch/rev-parse`, `rg`, `ls`, `dir`) with dangerous flags (`git -c`, `rg --pre`) blocked.
+- **Skill Path Traversal Protection:** Replaced unmaintained `serde_yaml` (`unsafe-libyaml`) with a safe frontmatter parser enforcing strict skill slug validation and canonical path containment on `.claude/skills/` sync.
+- **Windows Command & URL Hardening:** Replaced `cmd /C start` with `rundll32.exe url.dll,FileProtocolHandler` plus an HTTPS origin allowlist, and added strict validation for model slugs, effort flags, binary paths, local API URLs, and `.env`/`.bat` generation.
+- **Strict Tauri v2 CSP:** Replaced `"csp": null` with explicit production and development Content Security Policies.
 
 ## What's New in v0.2.0
 

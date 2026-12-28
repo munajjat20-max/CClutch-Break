@@ -33,7 +33,7 @@ import type {
   Tab,
 } from "./types";
 
-const APP_VERSION = "0.2.0";
+const APP_VERSION = "0.2.1";
 
 const DEFAULT_MODELS: Record<Backend, string[]> = {
   agy: [
@@ -121,6 +121,7 @@ export default function App() {
     base_url: "",
     github_client_id: "",
     github_client_secret: "",
+    allowed_github_users: "",
     port: 8787,
     agy_fast_model: "gemini-4-hydrogen-medium",
     agy_deep_model: "gemini-4-neon-high",
@@ -1031,6 +1032,17 @@ export default function App() {
                         setMcpCfg({ ...mcpCfg, github_client_secret: e.target.value })
                       }
                       placeholder="Stored only in local app data .env"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Allowed GitHub Usernames (Required — comma-separated)</label>
+                    <input
+                      className="input"
+                      value={mcpCfg.allowed_github_users}
+                      onChange={(e) =>
+                        setMcpCfg({ ...mcpCfg, allowed_github_users: e.target.value })
+                      }
+                      placeholder="your-github-username"
                     />
                   </div>
                   <div className="field">

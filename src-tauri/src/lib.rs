@@ -31,6 +31,11 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, new_settings: AppSettings) -> Result<(), String> {
+    runners::validate_local_api_url(&new_settings.local_api_url)?;
+    runners::validate_binary_path("Antigravity binary", &new_settings.agy_binary)?;
+    runners::validate_binary_path("Claude binary", &new_settings.claude_binary)?;
+    runners::validate_model_slug(&new_settings.local_default_model)?;
+    runners::validate_model_slug(&new_settings.gemini_default_model)?;
     settings::save_settings(&state.app_data_dir, &new_settings)
 }
 
@@ -96,8 +101,9 @@ async fn start_mcp_bridge(app: AppHandle, state: State<'_, AppState>) -> Result<
         return Err("Generate bridge files first before starting.".into());
     }
 
+    let py_bin = runners::validate_binary_path("Python binary", &cfg.python_binary)?;
     let args = vec!["agent_router.py".to_string()];
-    let mut child = runners::spawn_cli(&cfg.python_binary, &args, &dir)?;
+    let mut child = runners::spawn_cli(&py_bin, &args, &dir)?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -169,13 +175,26 @@ fn stop_mcp_bridge(state: State<'_, AppState>) -> Result<bool, String> {
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Only HTTPS URLs are allowed.".into());
+    let trimmed = url.trim();
+    let allowed_origins = [
+        "https://gemini.google.com",
+        "https://github.com",
+        "https://aistudio.google.com",
+        "https://claude.ai",
+    ];
+    let has_forbidden = trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '(' | ')')
+    });
+    if has_forbidden || !allowed_origins.iter().any(|o| trimmed.starts_with(o)) {
+        return Err("URL is not on the allowed HTTPS origin list.".into());
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
+        // Invoke Shell URL handler directly without cmd.exe shell parsing
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .spawn()
             .map_err(|e| e.to_string())?;
     }

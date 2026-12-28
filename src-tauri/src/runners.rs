@@ -64,6 +64,60 @@ pub struct HardwareStats {
     pub ram_total_gb: f64,
 }
 
+
+pub fn validate_binary_path(label: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return Err(format!("{label} is empty or too long."));
+    }
+    let forbidden = ['&', '|', '<', '>', '^', '%', ';', '"', '\'', '`', '$', '(', ')', '!', '\r', '\n', '\0'];
+    if trimmed.chars().any(|c| forbidden.contains(&c)) {
+        return Err(format!("{label} contains disallowed shell characters."));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_model_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("default".into());
+    }
+    if trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return Err(format!("Invalid model slug '{trimmed}'."));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_effort(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" | "auto" => Ok("auto".into()),
+        "low" | "medium" | "high" | "xhigh" | "max" => Ok(trimmed.to_string()),
+        _ => Err(format!("Invalid effort level '{trimmed}'.")),
+    }
+}
+
+pub fn validate_local_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Local API URL is invalid.".into());
+    }
+    let allowed = trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost")
+        || trimmed.starts_with("http://[::1]")
+        || trimmed.starts_with("https://");
+    if !allowed {
+        return Err("Local API URL must use http://127.0.0.1, http://localhost, http://[::1], or https://.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn make_command(program: &str, args: &[String], cwd: &Path, use_cmd_shim: bool) -> Command {
     #[cfg(windows)]
     let mut cmd = {
@@ -380,6 +434,9 @@ pub async fn run_cli_stream(
     cwd: &Path,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunMetrics, String> {
+    let binary = validate_binary_path("CLI binary", binary)?;
+    let model = validate_model_slug(model)?;
+    let effort = validate_effort(effort)?;
     let start = Instant::now();
     let mut args: Vec<String> = match backend {
         "claude" => vec![
@@ -407,7 +464,7 @@ pub async fn run_cli_stream(
         args.push(effort.trim().to_string());
     }
 
-    let mut child = spawn_cli(binary, &args, cwd)?;
+    let mut child = spawn_cli(&binary, &args, cwd)?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = if backend == "agy" {
@@ -546,13 +603,15 @@ pub async fn run_lm_studio_stream(
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunMetrics, String> {
     let start = Instant::now();
-    let url = format!("{}/v1/chat/completions", base_url.trim_end_matches('/'));
+    let safe_base = validate_local_api_url(base_url)?;
+    let safe_model = validate_model_slug(model)?;
+    let url = format!("{safe_base}/v1/chat/completions");
     let client = reqwest::Client::new();
 
     let resp = client
         .post(&url)
         .json(&serde_json::json!({
-            "model": model,
+            "model": safe_model,
             "stream": true,
             "stream_options": { "include_usage": true },
             "messages": [
@@ -650,10 +709,14 @@ pub async fn run_gemini_api_stream(
         return Err("Gemini API key is empty. Add your local key under Settings.".into());
     }
     let start = Instant::now();
-    let slug = if model.trim().is_empty() || model.trim() == "default" {
-        "gemini-2.5-flash"
+    let validated = validate_model_slug(model)?;
+    if validated.contains('/') {
+        return Err("Gemini API model slug cannot contain '/'.".into());
+    }
+    let slug = if validated == "default" {
+        "gemini-2.5-flash".to_string()
     } else {
-        model.trim()
+        validated
     };
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{slug}:streamGenerateContent?alt=sse"
@@ -763,15 +826,17 @@ pub async fn run_gemini_api_stream(
 
 pub async fn fetch_agy_quota(agy_binary: &str) -> Result<Value, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let safe_bin = validate_binary_path("Antigravity binary", agy_binary)?;
     let args = vec!["usage".into(), "--json".into()];
-    let stdout = run_cli_capture(agy_binary, &args, &cwd).await?;
+    let stdout = run_cli_capture(&safe_bin, &args, &cwd).await?;
     serde_json::from_str(&stdout).map_err(|e| format!("Invalid JSON from agy usage: {e}"))
 }
 
 pub async fn list_agy_models(agy_binary: &str) -> Result<Vec<String>, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let safe_bin = validate_binary_path("Antigravity binary", agy_binary)?;
     let args = vec!["models".into()];
-    let stdout = run_cli_capture(agy_binary, &args, &cwd).await?;
+    let stdout = run_cli_capture(&safe_bin, &args, &cwd).await?;
     let mut slugs: Vec<String> = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -796,7 +861,8 @@ pub async fn list_agy_models(agy_binary: &str) -> Result<Vec<String>, String> {
 }
 
 pub async fn list_local_models(base_url: &str) -> Result<Vec<String>, String> {
-    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let safe_base = validate_local_api_url(base_url)?;
+    let url = format!("{safe_base}/v1/models");
     let resp = reqwest::get(&url)
         .await
         .map_err(|e| format!("Local server unreachable at {url}: {e}"))?;
