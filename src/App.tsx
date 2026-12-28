@@ -81,13 +81,23 @@ const DEFAULT_GEMINI_MODELS: GeminiModelInfo[] = [
 const MCP_PRESETS: Array<McpServerConfig & { install_hint: string }> = [
   {
     id: "agent-browser",
-    name: "Vercel Agent Browser",
-    description: "Native Rust browser automation with compact @eN snapshots (vercel-labs/agent-browser).",
+    name: "Vercel Agent Browser (Recommended Default)",
+    description: "Best overall + required for Secret Vault (Google/ElevenLabs/2FA logins & compact @eN snapshots).",
     command: "agent-browser",
     args: ["mcp"],
     env: {},
     enabled_by_default: false,
     install_hint: "npm install -g agent-browser && agent-browser install",
+  },
+  {
+    id: "obscura",
+    name: "Obscura Browser (Fast / Public Pages)",
+    description: "Lightweight headless Rust browser (~30 MB RAM, no Chromium). Best for public pages & research without logins.",
+    command: "obscura",
+    args: ["mcp"],
+    env: {},
+    enabled_by_default: false,
+    install_hint: "Install obscura binary on PATH (or use command 'docker' with args: run --rm -i h4ckf0r0day/obscura mcp)",
   },
   {
     id: "blender",
