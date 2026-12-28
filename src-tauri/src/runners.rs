@@ -64,6 +64,7 @@ pub struct GeminiModelInfo {
     pub input_token_limit: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
 pub struct HardwareStats {
     pub gpu_name: String,
     pub vram_used_mb: i64,
